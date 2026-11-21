@@ -1,0 +1,65 @@
+services:
+  - type: web
+    name: agent-trust-mcp
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    plan: starter
+    autoDeploy: true
+    disk:
+      name: trust-data
+      mountPath: /var/lib/agent-trust-mcp
+      sizeGB: 1
+    envVars:
+      - key: X402_ENABLED
+        value: "false"
+      - key: X402_PRICE_USDC
+        value: "0.015"
+      - key: X402_PRICE_ISSUE_AGENT_CREDENTIAL_USDC
+        value: "0.05"
+      - key: X402_PRICE_VERIFY_AGENT_CREDENTIAL_USDC
+        value: "0"
+      - key: X402_PRICE_CAPTURE_CONSENT_USDC
+        value: "0.02"
+      - key: X402_PRICE_GET_CONSENT_RECORD_USDC
+        value: "0.01"
+      - key: X402_PRICE_AGENT_SPENDING_USDC
+        value: "0"
+      - key: X402_PAY_TO
+        sync: false
+      - key: X402_FACILITATOR_URL
+        sync: false
+      - key: X402_FACILITATOR_API_KEY
+        sync: false
+      - key: CDP_API_KEY_ID
+        sync: false
+      - key: CDP_API_KEY_SECRET
+        sync: false
+      - key: STRIPE_ENABLED
+        value: "false"
+      - key: STRIPE_SECRET_KEY
+        sync: false
+      - key: STRIPE_WEBHOOK_SECRET
+        sync: false
+      - key: STRIPE_PRICE_ID
+        sync: false
+      - key: STRIPE_SUCCESS_URL
+        sync: false
+      - key: STRIPE_CANCEL_URL
+        sync: false
+      - key: BILLING_DB_PATH
+        value: "/var/lib/agent-trust-mcp/billing.db"
+      - key: TRUST_DB_PATH
+        value: "/var/lib/agent-trust-mcp/trust.db"
+      - key: TRUST_SIGNING_KEY
+        sync: false
+      - key: SUBSCRIBER_MONTHLY_CREDIT_LIMIT
+        value: "1000"
+      - key: FREE_TIER_ENABLED
+        value: "true"
+      - key: FREE_MONTHLY_CREDITS
+        value: "50"
+      - key: ADMIN_KEY
+        sync: false
+      - key: RATE_LIMIT
+        value: "60/minute"

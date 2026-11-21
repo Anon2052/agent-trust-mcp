@@ -1,0 +1,45 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agent-trust-mcp"
+version = "0.1.0"
+description = "Agent identity + consent-trail MCP server (streamable HTTP) + REST API: signed agent credentials, per-transaction consent records, chargeback defense."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+dependencies = [
+    "fastmcp==4.1.2",
+    "fastapi==0.141.1",
+    "uvicorn==0.53.0",
+    "slowapi==0.1.10",
+    "httpx==0.28.1",
+    "stripe==15.6.1",
+    "cryptography==50.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.1.1",
+    "ruff==0.16.8",
+    "pip-audit==2.10.1",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+# legal_docs.py embeds the legal templates verbatim (long markdown lines are
+# intentional — the served text must match the source documents byte-for-byte).
+[tool.ruff.lint.per-file-ignores]
+"src/trust/legal_docs.py" = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
