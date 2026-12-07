@@ -1,5 +1,7 @@
 # agent-trust-mcp
 
+[![agent-trust-mcp MCP connector – tool definition quality and endpoint health on Glama](https://glama.ai/mcp/connectors/dev.ioconnex/agent-trust-mcp/badges/score.svg)](https://glama.ai/mcp/connectors/dev.ioconnex/agent-trust-mcp)
+
 "Know Your Agent" for agentic commerce: signed agent identity credentials + per-transaction consent records, as an MCP server (streamable HTTP) + REST API. Connector in the monetized IOConnex LLC portfolio.
 
 ## Plain English
