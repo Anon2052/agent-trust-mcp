@@ -16,6 +16,8 @@ services:
       # blueprint sync can never overwrite or expose them.
       - key: X402_ENABLED
         value: "true"
+      - key: MPP_ENABLED
+        value: "false"
       - key: X402_NETWORKS
         value: "base,solana,arbitrum,polygon"
       - key: X402_PAY_TO
