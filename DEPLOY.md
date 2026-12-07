@@ -1,6 +1,6 @@
 # Deploying agent-trust-mcp
 
-> **Do not deploy without Scott's explicit approval.** Every $7/mo service needs his sign-off and gets logged on the kanban + expense ledger.
+> Production deploys are operator-approved and logged.
 
 The service is a single stateless container: FastAPI REST + FastMCP (streamable HTTP at `/mcp`) + `/health`. Any host that runs a Dockerfile works.
 
@@ -14,11 +14,11 @@ The service is a single stateless container: FastAPI REST + FastMCP (streamable 
 |---|---|---|
 | `PORT` | `8000` | Injected automatically by the host — do not set manually |
 | `HOST` | `0.0.0.0` | |
-| `X402_ENABLED` | `false` | **Leave off** until ready to take mainnet payments |
+| `X402_ENABLED` | `true` | x402 v2 payments live on Base, Solana, Arbitrum, Polygon (see render.yaml) |
 | `RATE_LIMIT` | `60/minute` | e.g. `600/hour` |
 | `X402_PRICE_USDC` / `X402_PAY_TO` | `0.015` / unset | Per-tool overrides: `X402_PRICE_ISSUE_AGENT_CREDENTIAL_USDC` ($0.05), `X402_PRICE_CAPTURE_CONSENT_USDC` ($0.02), `X402_PRICE_GET_CONSENT_RECORD_USDC` ($0.01); verify + spending are free ($0) |
 | `BILLING_DB_PATH` | `/var/lib/agent-trust-mcp/billing.db` | SQLite file for Stripe subscriber keys. Prod default is the persistent-disk mount; override per env |
-| `SUBSCRIBER_MONTHLY_CREDIT_LIMIT` | `1000` | Fair-use credit cap per Pro subscriber per calendar month (UTC). Business call — Scott's to tune |
+| `SUBSCRIBER_MONTHLY_CREDIT_LIMIT` | `1000` | Fair-use credit cap per Pro subscriber per calendar month (UTC). Business call — operator-tunable |
 | `TRUST_DB_PATH` | `/var/lib/agent-trust-mcp/trust.db` | Consent-trail SQLite DB (persistent disk in prod) |
 | `TRUST_SIGNING_KEY` | unset | **Set in production** — 64 hex chars, Ed25519 seed (`sync: false` → Render prompts at deploy) |
 | `ADMIN_KEY` | unset | **Required** for `GET /billing/stats` |
@@ -32,11 +32,11 @@ The Stripe subscriber DB lives on a 1 GB Render persistent disk mounted at
 Disks are billable (~$0.25/GB/mo), so **verify, don't assume**: after the deploy,
 go to Dashboard → **agent-trust-mcp** → **Disk** page and confirm the disk exists.
 
-## Deploy steps (only with Scott's approval)
+## Deploy steps
 
 ### Render (recommended)
 1. Sign in at render.com → **New → Blueprint**.
-2. Connect the `Anon2052/agent-trust-mcp` repo (private — authorize the Render GitHub App).
+2. Connect the `Anon2052/agent-trust-mcp` repo (authorize the Render GitHub App).
 3. Blueprint name: `agent-trust-mcp`. Review shows one web service (Starter).
 4. **Deploy Blueprint** — when prompted, paste your `TRUST_SIGNING_KEY` (generate: `python -c "import secrets; print(secrets.token_hex(32))"`).
 5. **Create Web Service** — deploys on every push to `main`.

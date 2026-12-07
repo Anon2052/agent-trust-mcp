@@ -1,6 +1,6 @@
 """x402 metering middleware: four-network USDC, v1+v2, facilitator-verified.
 
-Ported 2026-12-07 (Scott's Path B authorization) from the proven
+Ported 2026-12-07 from the proven
 search-mcp :20261206a payment core to Card 46's tools, prices, and
 billing integration points. Per-call micropayments in the x402
 ``"exact"`` scheme across four network legs named by ``X402_NETWORKS``:
