@@ -285,3 +285,42 @@ def get_agent_reputation_history(
     if result is None:
         return {"found": False, "credential_id": credential_id}
     return {"found": True, "history": result}
+
+
+# --- Per-tool servers (v2 four-network port, 2026-12-07) --------------------
+# Each PAID tool is ALSO registered on its own single-tool FastMCP
+# server so rest_app can mount it at /paid/mcp/<tool>. The Bazaar
+# indexer catalogs a resource per URL, so every paid tool gets its
+# own paid URL whose endpoint serves exactly that one tool.
+# Registrations reuse the SAME function objects and names as the
+# aggregate server above — only the server (and therefore the mount
+# URL) differs. Without these mounts the alias URLs would challenge
+# correctly but a paid request would fall through the router to a
+# 404 (settle-then-404). Mirrors the search-mcp per-tool pattern.
+# Free tools get no alias: they serve free on the aggregate /mcp.
+
+
+def _single_tool_server(tool_name: str, fn) -> FastMCP:  # noqa: ANN001, ANN202
+    srv = FastMCP(
+        f"agent-trust-mcp-{tool_name}",
+        instructions=(
+            f"Single-tool endpoint for the agent-trust-mcp {tool_name} tool. "
+            "This server exposes exactly one tool; the full tool set lives "
+            "on the aggregate agent-trust-mcp server. Outputs are "
+            "verification evidence, not truth certification."
+        ),
+    )
+    srv.tool(name=tool_name)(fn)
+    return srv
+
+
+TOOL_SERVERS: dict[str, FastMCP] = {
+    "issue_agent_credential": _single_tool_server("issue_agent_credential", issue_agent_credential),
+    "capture_consent": _single_tool_server("capture_consent", capture_consent),
+    "get_consent_record": _single_tool_server("get_consent_record", get_consent_record),
+    "register_agent_addresses": _single_tool_server(
+        "register_agent_addresses", register_agent_addresses
+    ),
+    "revoke_agent_address": _single_tool_server("revoke_agent_address", revoke_agent_address),
+    "report_outcome": _single_tool_server("report_outcome", report_outcome),
+}

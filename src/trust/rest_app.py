@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import logging
 import os
+from contextlib import AsyncExitStack, asynccontextmanager
 
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
@@ -25,7 +26,7 @@ from . import x402 as x402_mod
 from .billing import router as billing_router
 from .billing import stripe_effective_enabled
 from .legal_docs import PRIVACY_POLICY, REFUND_POLICY, TERMS_OF_SERVICE
-from .mcp_server import mcp
+from .mcp_server import TOOL_SERVERS, mcp
 from .trust import TrustError
 from .x402 import X402PaymentMiddleware, warn_if_payments_live, x402_effective_enabled
 
@@ -94,25 +95,32 @@ class ReportOutcomeRequest(BaseModel):
 
 
 class _BareMcpAsgi:
-    """Serve the MCP ASGI app on the bare /mcp path (no trailing slash).
+    """Serve the MCP ASGI app on a bare mount path (no trailing slash).
 
     Starlette's Mount only matches /mcp/*, so the router 307-redirects the
     bare /mcp to /mcp/ — and many MCP clients don't follow redirects. This
     endpoint serves the same ASGI app directly, mirroring the child scope a
-    Mount would build (path "/" with root_path extended by "/mcp").
+    Mount would build (path "/" with root_path extended by the mount path).
+    ``mount_path`` defaults to "/mcp" (the canonical surface); per-tool
+    mounts pass their own "/paid/mcp/<tool>" path.
     """
 
-    def __init__(self, mcp_asgi):  # noqa: ANN001, ANN204
+    def __init__(self, mcp_asgi, mount_path: str = "/mcp"):  # noqa: ANN001, ANN204
         self.mcp_asgi = mcp_asgi
+        self.mount_path = mount_path
         # SlowAPI's middleware builds a route name from endpoint.__name__;
-        # plain instances don't have one, so provide it.
-        self.__name__ = "mcp_bare_path"
+        # plain instances don't have one, so provide it. Per-tool mounts
+        # get unique names derived from their mount path.
+        if mount_path == "/mcp":
+            self.__name__ = "mcp_bare_path"
+        else:
+            self.__name__ = "mcp_bare_path_" + mount_path.strip("/").replace("/", "_")
         self.__module__ = __name__
 
     async def __call__(self, scope, receive, send):  # noqa: ANN001, ANN202
         bare = dict(scope)
         bare["path"] = "/"
-        bare["root_path"] = scope.get("root_path", "") + "/mcp"
+        bare["root_path"] = scope.get("root_path", "") + self.mount_path
         await self.mcp_asgi(bare, receive, send)
 
 
@@ -123,6 +131,26 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
     # endpoint at the mount root, i.e. POST /mcp (the http_app default path
     # would double it to /mcp/mcp).
     mcp_asgi = mcp.http_app(path="/", transport="streamable-http", stateless_http=True)
+    mcp_lifespan = mcp_asgi.lifespan
+
+    # Per-tool MCP apps (v2 four-network port): one single-tool
+    # FastMCP app per paid tool, mounted at /paid/mcp/<tool> below.
+    # Each app has its own lifespan; all lifespans are composed into
+    # the parent app's.
+    tool_asgis: dict[str, object] = {}
+    lifespans = [mcp_lifespan]
+    for tool_name, tool_srv in TOOL_SERVERS.items():
+        tool_asgi = tool_srv.http_app(path="/", transport="streamable-http", stateless_http=True)
+        lifespans.append(tool_asgi.lifespan)
+        tool_asgis[tool_name] = tool_asgi
+
+    @asynccontextmanager
+    async def _combined_lifespan(app):  # noqa: ANN001, ANN202
+        async with AsyncExitStack() as stack:
+            for sub_lifespan in lifespans:
+                await stack.enter_async_context(sub_lifespan(app))
+            yield
+
     app = FastAPI(
         title="agent-trust-mcp",
         version=__version__,
@@ -139,7 +167,7 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             "attestation, rep-v1 default / rep-v2 opt-in), "
             "get_agent_reputation_history (free score-over-time)."
         ),
-        lifespan=mcp_asgi.lifespan,
+        lifespan=_combined_lifespan,
     )
 
     # x402 metering (env-gated, OFF by default) runs outermost.
@@ -194,18 +222,23 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
     # No @limiter.limit on this route: discovery must never 429. The
     # "/.well-known" prefix in EXEMPT_PREFIXES keeps the x402 middleware from
     # ever 402-challenging it, even when x402 payments are effectively
-    # enabled. Built at request time from build_discovery_manifest() so
+    # enabled. Built at request time from discovery_manifest() so
     # prices always reflect the live single source of truth (TOOL_PRICE_
-    # DEFAULTS + X402_PRICE_*_USDC env overrides).
+    # DEFAULTS + X402_PRICE_*_USDC env overrides). Served at both the
+    # .json path and the bare path (template parity).
+    @app.get("/.well-known/x402", include_in_schema=False)
     @app.get("/.well-known/x402.json", include_in_schema=False)
     async def x402_discovery_manifest():
-        return x402_mod.build_discovery_manifest()
+        return x402_mod.discovery_manifest()
 
     # --- Trust public key: anyone can verify credentials offline ------------
     @app.get("/.well-known/trust-pubkey.json", include_in_schema=False)
     async def trust_pubkey():
         return _trust.public_key_dict()
 
+    # Always-paid alias: same handler, but the middleware never
+    # free-tiers /paid/* — unpaid callers get the 402 challenge.
+    @app.post("/paid/credential/issue")
     @app.post("/credential/issue")
     @limiter.limit(limit)
     async def credential_issue(request: Request, body: IssueCredentialRequest):  # noqa: ANN001, ANN202
@@ -222,6 +255,7 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
     async def credential_verify(request: Request, body: CredentialRequest):  # noqa: ANN001, ANN202
         return _trust.verify_agent_credential(body.credential)
 
+    @app.post("/paid/consent/capture")
     @app.post("/consent/capture")
     @limiter.limit(limit)
     async def consent_capture(request: Request, body: CaptureConsentRequest):  # noqa: ANN001, ANN202
@@ -233,6 +267,7 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             scope=body.scope,
         )
 
+    @app.get("/paid/consent/{consent_id}")
     @app.get("/consent/{consent_id}")
     @limiter.limit(limit)
     async def consent_get(request: Request, consent_id: str):  # noqa: ANN001, ANN202
@@ -252,11 +287,13 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
     async def reputation_challenge(request: Request, body: ChallengeRequest):  # noqa: ANN001, ANN202
         return _rep.request_address_challenge(body.credential, body.chain, body.address)
 
+    @app.post("/paid/reputation/revoke")
     @app.post("/reputation/revoke")
     @limiter.limit(limit)
     async def reputation_revoke(request: Request, body: RevokeAddressRequest):  # noqa: ANN001, ANN202
         return _rep.revoke_address_binding(body.credential, body.chain, body.address)
 
+    @app.post("/paid/reputation/register")
     @app.post("/reputation/register")
     @limiter.limit(limit)
     async def reputation_register(request: Request, body: RegisterAddressesRequest):  # noqa: ANN001, ANN202
@@ -265,6 +302,7 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             [entry.model_dump() for entry in body.addresses],
         )
 
+    @app.post("/paid/reputation/report")
     @app.post("/reputation/report")
     @limiter.limit(limit)
     async def reputation_report(request: Request, body: ReportOutcomeRequest):  # noqa: ANN001, ANN202
@@ -317,6 +355,29 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
 
     # MCP over streamable HTTP, mounted at /mcp (stateless: safe to mount).
     app.mount("/mcp", mcp_asgi)
+
+    # Per-tool paid MCP URLs: one single-tool MCP app per paid tool
+    # at /paid/mcp/<tool>, so a paid tools/call to a cataloged alias
+    # URL actually executes the tool instead of settling into a 404.
+    # The middleware prices and challenges these URLs by the path
+    # tool (see x402._per_tool_name), and the 402's resource URL is
+    # the per-tool URL itself, so the Bazaar indexer credits settled
+    # payments against each tool's own resource.
+    for tool_name, tool_asgi in tool_asgis.items():
+        app.mount(f"/paid/mcp/{tool_name}", tool_asgi)
+
+    # Bare per-tool paths (no trailing slash): a Mount only matches
+    # /paid/mcp/<tool>/*, so exact-match Routes serve the bare path
+    # directly instead of 307-redirecting (see _BareMcpAsgi).
+    for tool_name, tool_asgi in tool_asgis.items():
+        app.router.routes.append(
+            Route(
+                f"/paid/mcp/{tool_name}",
+                _BareMcpAsgi(tool_asgi, f"/paid/mcp/{tool_name}"),
+                methods=["GET", "POST", "DELETE"],
+                include_in_schema=False,
+            )
+        )
 
     # Bare /mcp must not 307-redirect: serve the MCP app directly (see
     # _BareMcpAsgi). Appended after the mount; the mount's regex can't match
