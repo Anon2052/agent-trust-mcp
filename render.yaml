@@ -11,8 +11,19 @@ services:
       mountPath: /var/lib/agent-trust-mcp
       sizeGB: 1
     envVars:
+      # Declared == live (reconciled 2026-12-07 against the Render service env).
+      # Non-secret values are declared literally; secrets stay sync: false so a
+      # blueprint sync can never overwrite or expose them.
       - key: X402_ENABLED
-        value: "false"
+        value: "true"
+      - key: X402_NETWORKS
+        value: "base,solana,arbitrum,polygon"
+      - key: X402_PAY_TO
+        value: "0x7cc5aB4543372a6556C16c6F01e829c537F31871"
+      - key: X402_PAY_TO_SOLANA
+        value: "493Nootn8nMvfs57JmZuui5dVvAGxaj7Rq2Mywybmu21"
+      - key: X402_FACILITATOR_URL
+        value: "https://api.cdp.coinbase.com/platform/v2/x402"
       - key: X402_PRICE_USDC
         value: "0.015"
       - key: X402_PRICE_ISSUE_AGENT_CREDENTIAL_USDC
@@ -25,10 +36,18 @@ services:
         value: "0.01"
       - key: X402_PRICE_AGENT_SPENDING_USDC
         value: "0"
-      - key: X402_PAY_TO
-        sync: false
-      - key: X402_FACILITATOR_URL
-        sync: false
+      - key: X402_PRICE_REGISTER_AGENT_ADDRESSES_USDC
+        value: "0.02"
+      - key: X402_PRICE_REQUEST_ADDRESS_CHALLENGE_USDC
+        value: "0"
+      - key: X402_PRICE_REVOKE_AGENT_ADDRESS_USDC
+        value: "0.01"
+      - key: X402_PRICE_REPORT_OUTCOME_USDC
+        value: "0.01"
+      - key: X402_PRICE_GET_AGENT_REPUTATION_USDC
+        value: "0"
+      - key: X402_PRICE_GET_AGENT_REPUTATION_HISTORY_USDC
+        value: "0"
       - key: X402_FACILITATOR_API_KEY
         sync: false
       - key: CDP_API_KEY_ID

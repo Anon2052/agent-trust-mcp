@@ -29,7 +29,7 @@ Invalid/expired keys fall through to the normal x402 flow (not a hard error).
 
 Fair use: Pro subscriptions include ``SUBSCRIBER_MONTHLY_CREDIT_LIMIT``
 credits per calendar month (UTC; default 1000 credits = $10 of API calls for
-$9/mo — Scott's call, see PR body). Credits price calls by their x402 list
+$9/mo — operator pricing call). Credits price calls by their x402 list
 price: 1 credit = $0.01, so a $0.025 tool costs 2.5 credits and a $0.005 tool
 costs 0.5. Usage is tracked per subscriber-key hash in the same SQLite DB;
 the counter rolls over on the month boundary. Over the cap -> HTTP 429 with
@@ -50,7 +50,7 @@ treated as disabled (fail closed).
 
 Free tier: when x402 is enabled, anonymous callers (no subscriber key, no
 X-Payment) draw from a monthly free credit bucket keyed by client IP
-(``FREE_MONTHLY_CREDITS``, default 50 — Scott's call; kill switch
+(``FREE_MONTHLY_CREDITS``, default 50 — operator call; kill switch
 ``FREE_TIER_ENABLED``). Exhaustion -> HTTP 402 ``free_tier_exhausted``
 (429 stays exclusive to the subscriber cap). IPs are stored as SHA-256
 hashes, never raw.
@@ -117,7 +117,7 @@ def _ensure_usage_columns() -> None:
 
 
 # Monthly fair-use credit cap for the Pro subscription. Business decision —
-# this is Scott's call to tune. Rationale for 1000: $9/mo buys $10 of API
+# this is the operator's call to tune. Rationale for 1000: $9/mo buys $10 of API
 # calls at x402 list prices (1 credit = $0.01), so a $0.025 tool burns
 # 2.5 credits per call. Overridable per environment via
 # SUBSCRIBER_MONTHLY_CREDIT_LIMIT.
@@ -442,7 +442,7 @@ _FREE_TIER_SCHEMA = """CREATE TABLE IF NOT EXISTS free_tier_usage (
 )"""
 
 # Monthly free credit bucket for anonymous callers. Business decision — this
-# is Scott's call to tune. Default 50 credits = $0.50 of API calls at x402
+# is the operator's call to tune. Default 50 credits = $0.50 of API calls at x402
 # list prices (1 credit = $0.01). Same credit math as the subscriber cap:
 # ``x402.price_to_credits`` is the single source of truth — billing never
 # prices a call itself.
@@ -661,7 +661,7 @@ def admin_key_valid(provided: str) -> bool:
     """True iff ``provided`` matches the ``ADMIN_KEY`` env shared secret.
 
     Fail closed: no ADMIN_KEY set -> nothing validates (the stats endpoint
-    401s everything until Scott sets it on Render).
+    401s everything until the operator sets it on Render).
     """
     expected = os.environ.get("ADMIN_KEY", "").strip()
     if not expected:
@@ -807,7 +807,7 @@ def billing_stats(request: Request, days: int = 30, admin_key: str | None = None
 
     Authed by the ``ADMIN_KEY`` env shared secret, sent as the
     ``X-Admin-Key`` header or the ``?admin_key=`` query param; 401 JSON when
-    missing/mismatched. Scott MUST set ``ADMIN_KEY`` on Render (long random
+    missing/mismatched. The operator MUST set ``ADMIN_KEY`` on Render (long random
     string) — until then this endpoint 401s everything (fail closed).
 
     Cheap and un-metered: never consumes subscriber/free quota, never 402s
