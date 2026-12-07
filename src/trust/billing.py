@@ -177,6 +177,7 @@ def init_db() -> Path:
         conn.execute(_USAGE_SCHEMA)
         conn.execute(_FREE_TIER_SCHEMA)
         conn.execute(_USAGE_DAILY_SCHEMA)
+        conn.execute(_X402_SEEN_SCHEMA)
         conn.commit()
     _ensure_usage_columns()
     return path
@@ -184,6 +185,45 @@ def init_db() -> Path:
 
 def _now_iso() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+# Persistent x402 anti-replay claims (v2 four-network port, 2026-12-07,
+# mirroring search-mcp). Claims survive restarts and are shared across
+# workers, closing the gaps of an in-memory signature cache.
+_X402_SEEN_SCHEMA = """CREATE TABLE IF NOT EXISTS x402_seen_signatures (
+    signature TEXT PRIMARY KEY,
+    expires_at REAL NOT NULL
+)"""
+
+
+def claim_x402_signature(signature: str, expires_at: float) -> bool:
+    """Atomically claim an x402 payment replay key.
+
+    Returns True when the key was already claimed and has not expired
+    (a replay); False when this call claimed it. The claim is atomic
+    (INSERT on the PRIMARY KEY): concurrent duplicate submissions
+    across the facilitator-verify gap collapse to a single serve.
+    Expired rows are pruned opportunistically. An expired row can
+    never mask a live authorization: the claim TTL
+    (``x402.REPLAY_CLAIM_TTL_SECONDS``) always covers the longest
+    remaining authorization lifetime the sanity checks accept, so a
+    row only expires after its authorization is already invalid.
+    """
+    init_db()
+    with sqlite3.connect(db_path()) as conn:
+        try:
+            conn.execute(
+                "INSERT INTO x402_seen_signatures (signature, expires_at) VALUES (?, ?)",
+                (signature, expires_at),
+            )
+        except sqlite3.IntegrityError:
+            return True
+        conn.execute(
+            "DELETE FROM x402_seen_signatures WHERE expires_at <= ?",
+            (time.time(),),
+        )
+        conn.commit()
+        return False
 
 
 def create_subscriber(customer_id: str, email: str | None) -> str:
