@@ -176,3 +176,50 @@ def test_per_tool_mount_get_405_envelope(client):
     r = client.get("/paid/mcp/issue_agent_credential", headers=HEADERS)
     assert r.status_code == 405
     _assert_envelope(r, -32600)
+
+
+# Accept normalization (HIVE402 verification, 2026-12-09): generic probes
+# whose Accept lacks application/json (missing, text/html, SSE-only) got
+# 406 from the transport and could not verify the endpoint. A deficient
+# Accept is widened to the MCP pair; json_response=True means responses
+# are plain JSON either way. (*/* and application/json alone already
+# passed the transport, so the regression cases are the 406 variants.)
+
+
+def test_tools_list_with_html_accept(client):
+    r = client.post(
+        "/mcp",
+        json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        headers={"Accept": "text/html"},
+    )
+    assert r.status_code == 200
+    assert "tools" in r.json()["result"]
+
+
+def test_initialize_with_sse_only_accept(client):
+    r = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2025-03-26",
+                "capabilities": {},
+                "clientInfo": {"name": "probe", "version": "0"},
+            },
+        },
+        headers={"Accept": "text/event-stream"},
+    )
+    assert r.status_code == 200
+    assert "result" in r.json()
+
+
+def test_per_tool_mount_with_html_accept(client):
+    r = client.post(
+        "/paid/mcp/issue_agent_credential",
+        json={"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+        headers={"Accept": "text/html"},
+    )
+    assert r.status_code == 200
+    assert "tools" in r.json()["result"]

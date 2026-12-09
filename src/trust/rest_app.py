@@ -165,6 +165,7 @@ _MCP_PLAINTEXT_ERROR_CODES = {
     403: -32600,  # Invalid Request (forbidden Origin)
     404: -32601,  # Method not found (unknown sub-path under the mount)
     405: -32600,  # Invalid Request (GET/HEAD on a POST-only endpoint)
+    406: -32600,  # Invalid Request (Accept lacks the MCP media types)
     421: -32600,  # Invalid Request (misdirected Host)
 }
 _MCP_PLAINTEXT_ERROR_MESSAGES = {
@@ -172,8 +173,45 @@ _MCP_PLAINTEXT_ERROR_MESSAGES = {
     403: "Forbidden",
     404: "Method not found",
     405: "Method not allowed",
+    406: "Not acceptable",
     421: "Misdirected request",
 }
+
+_MCP_ACCEPT = b"application/json, text/event-stream"
+
+
+class _McpAcceptMiddleware:
+    """Normalize the Accept header on MCP POSTs before transport negotiation.
+
+    The streamable-HTTP transport 406s any POST whose Accept header does
+    not include application/json (HIVE402 verification, 2026-12-09:
+    generic probes with a missing or non-JSON Accept — health checkers,
+    directory verifiers — got 406 on the bare /mcp mount, so they could
+    not verify the endpoint at all). This service runs
+    json_response=True, so every MCP response is plain JSON regardless;
+    widening a deficient Accept to the MCP pair changes nothing a
+    spec-compliant client sees and lets generic probes reach initialize /
+    tools/list. Requests already carrying both media types pass through
+    untouched.
+    """
+
+    def __init__(self, app) -> None:  # noqa: ANN001, ANN204
+        self._app = app
+
+    async def __call__(self, scope, receive, send) -> None:  # noqa: ANN001, ANN202
+        if scope.get("type") == "http" and scope.get("method") == "POST":
+            headers = scope.get("headers", [])
+            accept = b""
+            for name, value in headers:
+                if name.lower() == b"accept":
+                    accept = value.lower()
+                    break
+            if b"application/json" not in accept or b"text/event-stream" not in accept:
+                scope = dict(scope)
+                scope["headers"] = [
+                    (name, value) for name, value in headers if name.lower() != b"accept"
+                ] + [(b"accept", _MCP_ACCEPT)]
+        await self._app(scope, receive, send)
 
 
 class _McpEnvelopeMiddleware:
@@ -286,7 +324,7 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
         allowed_origins=mcp_allowed_origins(),
     )
     mcp_lifespan = mcp_asgi.lifespan
-    mcp_asgi = _McpEnvelopeMiddleware(mcp_asgi)
+    mcp_asgi = _McpEnvelopeMiddleware(_McpAcceptMiddleware(mcp_asgi))
 
     # Per-tool MCP apps (v2 four-network port): one single-tool
     # FastMCP app per paid tool, mounted at /paid/mcp/<tool> below.
@@ -305,7 +343,7 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
             allowed_origins=mcp_allowed_origins(),
         )
         lifespans.append(tool_asgi.lifespan)
-        tool_asgis[tool_name] = _McpEnvelopeMiddleware(tool_asgi)
+        tool_asgis[tool_name] = _McpEnvelopeMiddleware(_McpAcceptMiddleware(tool_asgi))
 
     @asynccontextmanager
     async def _combined_lifespan(app):  # noqa: ANN001, ANN202

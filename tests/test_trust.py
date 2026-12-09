@@ -76,6 +76,34 @@ def test_verify_rejects_expired_credential():
     assert "expired" in verdict["error"]
 
 
+def test_verify_expiry_is_utc_not_local_time(monkeypatch):
+    # expires_at is UTC; verification must not depend on the host timezone.
+    # Under America/Phoenix (UTC-7), a local-time reading of a credential
+    # that expired 2 minutes ago UTC would place expiry ~7h in the future
+    # and wrongly verify it.
+    import os
+    import time as time_mod
+    from datetime import datetime, timedelta, timezone
+
+    if not hasattr(time_mod, "tzset"):
+        pytest.skip("tzset unavailable on this platform")
+    monkeypatch.setenv("TZ", "America/Phoenix")
+    time_mod.tzset()
+    try:
+        expired_at = datetime.now(timezone.utc) - timedelta(seconds=120)
+        cred = _issue()
+        claims = {k: v for k, v in cred.items() if k != "signature"}
+        claims["expires_at"] = expired_at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        cred = dict(claims)
+        cred["signature"] = trust._sign_b64(trust._canonical(claims))
+        verdict = trust.verify_agent_credential(cred)
+        assert verdict["valid"] is False
+        assert "expired" in verdict["error"]
+    finally:
+        os.environ.pop("TZ", None)
+        time_mod.tzset()
+
+
 def test_verify_rejects_garbage():
     assert trust.verify_agent_credential(None)["valid"] is False
     assert trust.verify_agent_credential({"foo": 1})["valid"] is False
