@@ -31,6 +31,8 @@ from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric import ed25519
 
+from .errors import hinted
+
 log = logging.getLogger("trust.trust")
 
 ISSUER = "agent-trust-mcp"
@@ -161,24 +163,64 @@ def _validate_issue_args(
     agent_name: str, owner: str, spending_cap_usd: float, scopes: list, ttl_days: int
 ) -> None:
     if not isinstance(agent_name, str) or not 1 <= len(agent_name) <= 100:
-        raise TrustError("agent_name must be a string of 1-100 chars")
+        raise TrustError(
+            hinted(
+                "agent_name must be a string of 1-100 chars",
+                "pass a short human-readable agent name, e.g. 'shopper-1'",
+            )
+        )
     if not isinstance(owner, str) or not 1 <= len(owner) <= 200:
-        raise TrustError("owner must be a string of 1-200 chars")
+        raise TrustError(
+            hinted(
+                "owner must be a string of 1-200 chars",
+                "pass the accountable human or organization, e.g. 'Acme Inc'",
+            )
+        )
     try:
         cap = float(spending_cap_usd)
     except (TypeError, ValueError) as exc:
-        raise TrustError("spending_cap_usd must be a positive number") from exc
+        raise TrustError(
+            hinted(
+                "spending_cap_usd must be a positive number",
+                "pass a JSON number, e.g. 500 or 500.00 (no currency symbols)",
+            )
+        ) from exc
     if not 0 < cap <= 1_000_000:
-        raise TrustError("spending_cap_usd must be > 0 and <= 1000000")
+        raise TrustError(
+            hinted(
+                "spending_cap_usd must be > 0 and <= 1000000",
+                "choose a cap between 0.01 and 1000000 USD",
+            )
+        )
     if not isinstance(scopes, list) or not 1 <= len(scopes) <= 50:
-        raise TrustError("scopes must be a non-empty list (max 50)")
+        raise TrustError(
+            hinted(
+                "scopes must be a non-empty list (max 50)",
+                'pass a list of permission scope strings, e.g. ["shopping", "travel"]',
+            )
+        )
     for scope in scopes:
         if not isinstance(scope, str) or not 1 <= len(scope) <= 64:
-            raise TrustError("each scope must be a string of 1-64 chars")
+            raise TrustError(
+                hinted(
+                    "each scope must be a string of 1-64 chars",
+                    "use short scope names, e.g. 'shopping' or 'travel'",
+                )
+            )
     if not isinstance(ttl_days, int) or isinstance(ttl_days, bool):
-        raise TrustError("ttl_days must be an integer")
+        raise TrustError(
+            hinted(
+                "ttl_days must be an integer",
+                "pass whole days as a JSON integer, e.g. 30",
+            )
+        )
     if not 1 <= ttl_days <= MAX_TTL_DAYS:
-        raise TrustError(f"ttl_days must be 1-{MAX_TTL_DAYS}")
+        raise TrustError(
+            hinted(
+                f"ttl_days must be 1-{MAX_TTL_DAYS}",
+                "choose a credential lifetime between 1 and 365 days (default 30)",
+            )
+        )
 
 
 def issue_agent_credential(
@@ -226,7 +268,12 @@ def verify_agent_credential(credential: dict) -> dict:
     ``{"valid": False, "error": "..."}``. Never raises on bad input.
     """
     if not isinstance(credential, dict):
-        return {"valid": False, "error": "credential must be an object"}
+        return {
+            "valid": False,
+            "error": "credential must be an object",
+            "hint": "pass the credential object exactly as returned by "
+            "issue_agent_credential (a JSON object with claims plus signature)",
+        }
     signature = credential.get("signature")
     claims = {k: v for k, v in credential.items() if k != "signature"}
     required = (
@@ -241,20 +288,49 @@ def verify_agent_credential(credential: dict) -> dict:
     )
     missing = [k for k in required if k not in claims]
     if missing:
-        return {"valid": False, "error": f"missing claims: {', '.join(missing)}"}
+        return {
+            "valid": False,
+            "error": f"missing claims: {', '.join(missing)}",
+            "hint": "the credential is incomplete; pass the full object "
+            "returned by issue_agent_credential without removing fields",
+        }
     if claims.get("issuer") != ISSUER:
-        return {"valid": False, "error": f"unknown issuer {claims.get('issuer')!r}"}
+        return {
+            "valid": False,
+            "error": f"unknown issuer {claims.get('issuer')!r}",
+            "hint": "only credentials issued by this service verify here; "
+            "issue one with issue_agent_credential",
+        }
     if not isinstance(signature, str) or not signature:
-        return {"valid": False, "error": "missing signature"}
+        return {
+            "valid": False,
+            "error": "missing signature",
+            "hint": "include the signature field exactly as issued; unsigned claims cannot verify",
+        }
     if not _verify_b64(_canonical(claims), signature):
-        return {"valid": False, "error": "invalid signature"}
+        return {
+            "valid": False,
+            "error": "invalid signature",
+            "hint": "the claims do not match the signature; pass the "
+            "credential unmodified, or issue a fresh credential",
+        }
     try:
         exp = time.strptime(str(claims["expires_at"]), "%Y-%m-%dT%H:%M:%SZ")
         expired = time.mktime(exp) < _now_epoch() - 5  # 5s clock-skew grace
     except (ValueError, TypeError):
-        return {"valid": False, "error": "unparseable expires_at"}
+        return {
+            "valid": False,
+            "error": "unparseable expires_at",
+            "hint": "expires_at must be the ISO-8601 UTC timestamp as "
+            "issued; pass the credential unmodified",
+        }
     if expired:
-        return {"valid": False, "error": "credential expired"}
+        return {
+            "valid": False,
+            "error": "credential expired",
+            "hint": "issue a fresh credential with issue_agent_credential "
+            "and retry with the new credential",
+        }
     return {"valid": True, "claims": claims}
 
 
@@ -306,32 +382,73 @@ def capture_consent(
     """
     verdict = verify_agent_credential(credential)
     if not verdict["valid"]:
-        raise TrustError(f"invalid credential: {verdict['error']}")
+        raise TrustError(
+            hinted(
+                f"invalid credential: {verdict['error']}",
+                verdict.get(
+                    "hint",
+                    "pass the credential object exactly as returned by issue_agent_credential",
+                ),
+            )
+        )
     claims = verdict["claims"]
     if not isinstance(merchant, str) or not 1 <= len(merchant) <= 200:
-        raise TrustError("merchant must be a string of 1-200 chars")
+        raise TrustError(
+            hinted(
+                "merchant must be a string of 1-200 chars",
+                "pass the merchant name, e.g. 'Example Store'",
+            )
+        )
     try:
         amount = round(float(amount_usd), 2)
     except (TypeError, ValueError) as exc:
-        raise TrustError("amount_usd must be a positive number") from exc
+        raise TrustError(
+            hinted(
+                "amount_usd must be a positive number",
+                "pass the purchase amount as a JSON number, e.g. 49.99",
+            )
+        ) from exc
     if amount <= 0:
-        raise TrustError("amount_usd must be positive")
+        raise TrustError(
+            hinted(
+                "amount_usd must be positive",
+                "pass an amount greater than 0, e.g. 49.99",
+            )
+        )
     if not isinstance(description, str) or not 1 <= len(description) <= 500:
-        raise TrustError("description must be a string of 1-500 chars")
+        raise TrustError(
+            hinted(
+                "description must be a string of 1-500 chars",
+                "describe the purchase in one line, e.g. '2x running shoes'",
+            )
+        )
     if scope is not None:
         if not isinstance(scope, str) or not 1 <= len(scope) <= 64:
-            raise TrustError("scope must be a string of 1-64 chars")
+            raise TrustError(
+                hinted(
+                    "scope must be a string of 1-64 chars",
+                    "omit scope, or pass one of the credential's granted scopes",
+                )
+            )
         if scope not in claims["scopes"]:
             raise TrustError(
-                f"scope {scope!r} not granted by this credential "
-                f"(granted: {', '.join(claims['scopes'])})"
+                hinted(
+                    f"scope {scope!r} not granted by this credential "
+                    f"(granted: {', '.join(claims['scopes'])})",
+                    "use one of the granted scopes, omit scope, or issue a "
+                    "credential that grants this scope",
+                )
             )
     spent, _count = _spent_for_credential(claims["credential_id"])
     cap = float(claims["spending_cap_usd"])
     if spent + amount > cap:
         raise TrustError(
-            f"spending cap exceeded: ${spent:.2f} already authorized of "
-            f"${cap:.2f} cap; ${amount:.2f} would exceed it"
+            hinted(
+                f"spending cap exceeded: ${spent:.2f} already authorized of "
+                f"${cap:.2f} cap; ${amount:.2f} would exceed it",
+                "lower the amount to fit the remaining cap (see "
+                "agent_spending), or issue a credential with a higher cap",
+            )
         )
 
     record = {
@@ -409,7 +526,15 @@ def agent_spending(credential: dict) -> dict:
     """
     verdict = verify_agent_credential(credential)
     if not verdict["valid"]:
-        raise TrustError(f"invalid credential: {verdict['error']}")
+        raise TrustError(
+            hinted(
+                f"invalid credential: {verdict['error']}",
+                verdict.get(
+                    "hint",
+                    "pass the credential object exactly as returned by issue_agent_credential",
+                ),
+            )
+        )
     claims = verdict["claims"]
     spent, count = _spent_for_credential(claims["credential_id"])
     cap = round(float(claims["spending_cap_usd"]), 2)

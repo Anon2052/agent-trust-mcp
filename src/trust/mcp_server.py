@@ -10,10 +10,53 @@ signed, deterministic reputation score.
 
 from __future__ import annotations
 
+from typing import Annotated, Literal
+
 from fastmcp import FastMCP
+from fastmcp.exceptions import ToolError
+from pydantic import Field
 
 from . import reputation as _rep
 from . import trust as _trust
+from .errors import ErrorHintsMiddleware
+from .trust import TrustError
+
+ALL_TOOLS = (
+    "issue_agent_credential",
+    "verify_agent_credential",
+    "capture_consent",
+    "get_consent_record",
+    "agent_spending",
+    "register_agent_addresses",
+    "request_address_challenge",
+    "revoke_agent_address",
+    "report_outcome",
+    "get_agent_reputation",
+    "get_agent_reputation_history",
+)
+
+Credential = Annotated[
+    dict,
+    Field(
+        examples=[
+            {
+                "credential_id": "cred_...",
+                "agent_name": "shopper-1",
+                "owner": "Acme Inc",
+                "spending_cap_usd": 500,
+                "scopes": ["shopping"],
+                "issued_at": "2026-12-09T00:00:00Z",
+                "expires_at": "2027-01-08T00:00:00Z",
+                "issuer": "agent-trust-mcp",
+                "signature": "<base64>",
+            }
+        ]
+    ),
+]
+Chain = Annotated[Literal["base", "solana"], Field(examples=["solana"])]
+Formula = Annotated[Literal["rep-v1", "rep-v2"], Field(examples=["rep-v1"])]
+OptionalChain = Annotated[Literal["base", "solana"] | None, Field(examples=["solana"])]
+OptionalFormula = Annotated[Literal["rep-v1", "rep-v2"] | None, Field(examples=["rep-v1"])]
 
 mcp = FastMCP(
     "agent-trust-mcp",
@@ -47,52 +90,84 @@ mcp = FastMCP(
         "get_agent_reputation_history: free score-over-time replay for an "
         "identity. "
         "Credentials are self-contained Ed25519-signed JSON; the service public "
-        "key is published at /.well-known/trust-pubkey.json."
+        "key is published at /.well-known/trust-pubkey.json. "
+        "Tool errors return isError results whose text names the problem "
+        "and carries a Hint: with the valid call shape and an example."
     ),
+    middleware=[ErrorHintsMiddleware(ALL_TOOLS)],
 )
 
 
 @mcp.tool(name="issue_agent_credential")
 def issue_agent_credential(
-    agent_name: str,
-    owner: str,
-    spending_cap_usd: float,
-    scopes: list,
-    ttl_days: int = 30,
+    agent_name: Annotated[str, Field(min_length=1, max_length=100, examples=["shopper-1"])],
+    owner: Annotated[str, Field(min_length=1, max_length=200, examples=["Acme Inc"])],
+    spending_cap_usd: Annotated[float, Field(gt=0, le=1_000_000, examples=[500])],
+    scopes: Annotated[
+        list[Annotated[str, Field(min_length=1, max_length=64)]],
+        Field(min_length=1, max_length=50, examples=[["shopping", "travel"]]),
+    ],
+    ttl_days: Annotated[int, Field(ge=1, le=365, examples=[30])] = 30,
 ) -> dict:
     """Issue a signed agent credential (identity + spending cap + scopes).
+
+    Returns the credential object (claims + Ed25519 signature); pass
+    it back unmodified to the other tools. Outputs are verification
+    evidence, not truth certification.
+
+    Example: {"agent_name": "shopper-1", "owner": "Acme Inc",
+    "spending_cap_usd": 500, "scopes": ["shopping"], "ttl_days": 30}
+
+    Errors: an out-of-range name/owner/cap/scopes/ttl value returns
+    an isError result naming the argument and its valid range. Every
+    error text carries a Hint: with the valid call shape.
 
     Args:
         agent_name: Human-readable agent name (1-100 chars).
         owner: Accountable human/org (1-200 chars).
         spending_cap_usd: Max total authorized spend, USD (> 0, <= 1000000).
-        scopes: Non-empty list of permission scopes (e.g. ["shopping", "travel"]).
+        scopes: Non-empty list of permission scopes (1-50 entries,
+            each 1-64 chars; e.g. ["shopping", "travel"]).
         ttl_days: Credential lifetime in days (1-365, default 30).
     """
-    return _trust.issue_agent_credential(
-        agent_name, owner, spending_cap_usd, scopes, ttl_days=ttl_days
-    )
+    try:
+        return _trust.issue_agent_credential(
+            agent_name, owner, spending_cap_usd, scopes, ttl_days=ttl_days
+        )
+    except TrustError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(name="verify_agent_credential")
-def verify_agent_credential(credential: dict) -> dict:
+def verify_agent_credential(credential: Credential) -> dict:
     """Verify an agent credential's signature and expiry. Free.
 
-    Args:
-        credential: The credential object as issued (claims + signature).
+    Never raises on bad input: returns {"valid": True, "claims":
+    {...}} or {"valid": False, "error": ..., "hint": ...} where the
+    hint says how to fix the credential.
 
-    Returns {"valid": True, "claims": {...}} or {"valid": False, "error": ...}.
+    Example: {"credential": {"credential_id": "cred_...", ...,
+    "signature": "<base64>"}}
+
+    Errors: a non-object credential, missing claims, an unknown
+    issuer, a missing/invalid signature, or an expired credential
+    returns valid=false with an error and a Hint: naming the fix
+    (e.g. issue a fresh credential when expired).
+
+    Args:
+        credential: The credential object as issued (claims +
+            signature), passed back unmodified.
     """
     return _trust.verify_agent_credential(credential)
 
 
 @mcp.tool(name="capture_consent")
 def capture_consent(
-    credential: dict,
-    merchant: str,
-    amount_usd: float,
-    description: str,
-    scope: str | None = None,
+    credential: Credential,
+    merchant: Annotated[str, Field(min_length=1, max_length=200, examples=["Example Store"])],
+    amount_usd: Annotated[float, Field(gt=0, examples=[49.99])],
+    description: Annotated[str, Field(min_length=1, max_length=500, examples=["2x running shoes"])],
+    scope: Annotated[str | None, Field(min_length=1, max_length=64, examples=["shopping"])] = None,
 ) -> dict:
     """Capture a signed per-transaction consent record against a credential.
 
@@ -100,42 +175,90 @@ def capture_consent(
     service-signed receipt — the machine-readable authorization for
     chargeback defense.
 
+    Example: {"credential": {...}, "merchant": "Example Store",
+    "amount_usd": 49.99, "description": "2x running shoes",
+    "scope": "shopping"}
+
+    Errors: an invalid/expired credential, a scope the credential
+    does not grant, an amount over the remaining spending cap, or an
+    out-of-range merchant/amount/description returns an isError
+    result naming the failure. Every error text carries a Hint:
+    with the valid values and the next step (e.g. check
+    agent_spending, or issue a higher-cap credential).
+
     Args:
-        credential: The agent credential object.
+        credential: The agent credential object as issued.
         merchant: Merchant name (1-200 chars).
         amount_usd: Purchase amount in USD (positive).
         description: What is being purchased (1-500 chars).
         scope: Optional scope this purchase falls under; must be granted
             by the credential when given.
     """
-    return _trust.capture_consent(credential, merchant, amount_usd, description, scope=scope)
+    try:
+        return _trust.capture_consent(credential, merchant, amount_usd, description, scope=scope)
+    except TrustError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(name="get_consent_record")
-def get_consent_record(consent_id: str) -> dict:
+def get_consent_record(
+    consent_id: Annotated[
+        str, Field(min_length=1, max_length=128, examples=["con_0123456789abcdef"])
+    ],
+) -> dict:
     """Fetch a stored consent record by ID. Chargeback-defense lookup.
+
+    Example: {"consent_id": "con_0123456789abcdef"}
+
+    Errors: an unknown consent_id returns {"found": False, ...}
+    with a Hint: to check the ID from the capture_consent receipt.
 
     Args:
         consent_id: The consent_id returned by capture_consent.
     """
     record = _trust.get_consent_record(consent_id)
     if record is None:
-        return {"found": False, "consent_id": consent_id}
+        return {
+            "found": False,
+            "consent_id": consent_id,
+            "hint": "no consent record has this ID; use the consent_id "
+            "from the capture_consent receipt, exactly as returned",
+        }
     return {"found": True, "record": record}
 
 
 @mcp.tool(name="agent_spending")
-def agent_spending(credential: dict) -> dict:
+def agent_spending(credential: Credential) -> dict:
     """Spending position for a credential: cap vs authorized vs remaining. Free.
 
+    Example: {"credential": {"credential_id": "cred_...", ...,
+    "signature": "<base64>"}}
+
+    Errors: an invalid or expired credential returns an isError
+    result naming the failure, with a Hint: (e.g. issue a fresh
+    credential when expired).
+
     Args:
-        credential: The agent credential object.
+        credential: The agent credential object as issued.
     """
-    return _trust.agent_spending(credential)
+    try:
+        return _trust.agent_spending(credential)
+    except TrustError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(name="register_agent_addresses")
-def register_agent_addresses(credential: dict, addresses: list) -> dict:
+def register_agent_addresses(
+    credential: Credential,
+    addresses: Annotated[
+        list[dict],
+        Field(
+            min_length=1,
+            max_length=10,
+            examples=[[{"chain": "solana", "address": "7xKz...base58..."}]],
+        ),
+    ],
+) -> dict:
     """Bind on-chain addresses (Base and/or Solana) to an identity.
 
     Present the identity's own credential; each address is stored as a
@@ -147,16 +270,35 @@ def register_agent_addresses(credential: dict, addresses: list) -> dict:
     recorded as verified); EVM proofs are rejected (verification not yet
     supported); entries without a proof bind as unverified claims.
 
+    Example: {"credential": {...}, "addresses": [{"chain": "solana",
+    "address": "7xKz...base58..."}]}
+
+    Errors: an invalid credential, a malformed address for its
+    chain, an address already bound to another identity, or an
+    invalid/expired/reused proof returns an isError result naming
+    the failure. Every error text carries a Hint: with the valid
+    format and the next step (e.g. request a fresh challenge).
+
     Args:
         credential: The identity's credential object (as issued).
         addresses: 1-10 entries of {"chain": "base"|"solana",
             "address": "...", "proof": {"challenge_id", "signature"}?}.
     """
-    return _rep.register_agent_addresses(credential, addresses)
+    try:
+        return _rep.register_agent_addresses(credential, addresses)
+    except TrustError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(name="request_address_challenge")
-def request_address_challenge(credential: dict, chain: str, address: str) -> dict:
+def request_address_challenge(
+    credential: Credential,
+    chain: Chain,
+    address: Annotated[
+        str,
+        Field(min_length=1, max_length=128, examples=["7xKz...base58..."]),
+    ],
+) -> dict:
     """Issue a single-use signing challenge for one address. Free.
 
     The registrant signs the returned message with the wallet key and
@@ -164,40 +306,78 @@ def request_address_challenge(credential: dict, chain: str, address: str) -> dic
     register_agent_addresses. Challenges expire after 10 minutes and
     cannot be reused. Issuing a challenge binds nothing by itself.
 
+    Example: {"credential": {...}, "chain": "solana",
+    "address": "7xKz...base58..."}
+
+    Errors: an invalid credential, an unknown chain, a malformed
+    address, or an address bound to another identity returns an
+    isError result naming the failure, with a Hint: and the valid
+    values.
+
     Args:
         credential: The identity's credential object (as issued).
         chain: "base" or "solana".
         address: The address to prove ownership of.
     """
-    return _rep.request_address_challenge(credential, chain, address)
+    try:
+        return _rep.request_address_challenge(credential, chain, address)
+    except TrustError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(name="revoke_agent_address")
-def revoke_agent_address(credential: dict, chain: str, address: str) -> dict:
+def revoke_agent_address(
+    credential: Credential,
+    chain: Chain,
+    address: Annotated[
+        str,
+        Field(min_length=1, max_length=128, examples=["7xKz...base58..."]),
+    ],
+) -> dict:
     """Revoke one of the caller's own address bindings.
 
     Only the owning identity may revoke. The binding disappears from
     queries and the address becomes free for re-binding, but past outcome
     events about the identity are kept (history is not rewritten).
 
+    Example: {"credential": {...}, "chain": "solana",
+    "address": "7xKz...base58..."}
+
+    Errors: an invalid credential, no active binding for the
+    address, or a binding owned by another identity returns an
+    isError result naming the failure, with a Hint: and the next
+    step.
+
     Args:
         credential: The identity's credential object (as issued).
         chain: "base" or "solana".
         address: The bound address to revoke.
     """
-    return _rep.revoke_address_binding(credential, chain, address)
+    try:
+        return _rep.revoke_address_binding(credential, chain, address)
+    except TrustError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(name="report_outcome")
 def report_outcome(
-    reporter_credential: dict,
-    outcome: str,
-    subject_credential_id: str | None = None,
-    subject_chain: str | None = None,
-    subject_address: str | None = None,
-    amount_usd: float | None = None,
-    reference: str | None = None,
-    note: str | None = None,
+    reporter_credential: Credential,
+    outcome: Annotated[Literal["success", "failure", "dispute"], Field(examples=["success"])],
+    subject_credential_id: Annotated[
+        str | None, Field(min_length=1, max_length=128, examples=["cred_..."])
+    ] = None,
+    subject_chain: OptionalChain = None,
+    subject_address: Annotated[
+        str | None,
+        Field(min_length=1, max_length=128, examples=["7xKz...base58..."]),
+    ] = None,
+    amount_usd: Annotated[float | None, Field(ge=0, le=1_000_000_000, examples=[49.99])] = None,
+    reference: Annotated[
+        str | None, Field(min_length=1, max_length=200, examples=["con_..."])
+    ] = None,
+    note: Annotated[
+        str | None, Field(min_length=1, max_length=500, examples=["Delivered on time"])
+    ] = None,
 ) -> dict:
     """Report a transaction outcome about another agent identity.
 
@@ -205,6 +385,15 @@ def report_outcome(
     anonymous reports are not accepted). Identify the subject by
     subject_credential_id OR by (subject_chain, subject_address) bound to
     the subject. Self-reports are rejected.
+
+    Example: {"reporter_credential": {...}, "outcome": "success",
+    "subject_credential_id": "cred_...", "amount_usd": 49.99}
+
+    Errors: an invalid reporter credential, an unknown outcome,
+    identifying the subject both ways or neither way, a subject
+    address bound to no identity, a self-report, or a duplicate
+    (reporter, subject, reference) report returns an isError result
+    naming the failure, with a Hint: and the valid call shape.
 
     Args:
         reporter_credential: The reporting identity's credential object.
@@ -217,24 +406,32 @@ def report_outcome(
             a (reporter, subject, reference) triple can be reported once.
         note: Optional free-text note (1-500 chars).
     """
-    return _rep.report_outcome(
-        reporter_credential,
-        outcome,
-        subject_credential_id=subject_credential_id,
-        subject_chain=subject_chain,
-        subject_address=subject_address,
-        amount_usd=amount_usd,
-        reference=reference,
-        note=note,
-    )
+    try:
+        return _rep.report_outcome(
+            reporter_credential,
+            outcome,
+            subject_credential_id=subject_credential_id,
+            subject_chain=subject_chain,
+            subject_address=subject_address,
+            amount_usd=amount_usd,
+            reference=reference,
+            note=note,
+        )
+    except TrustError as exc:
+        raise ToolError(str(exc)) from exc
 
 
 @mcp.tool(name="get_agent_reputation")
 def get_agent_reputation(
-    credential_id: str | None = None,
-    chain: str | None = None,
-    address: str | None = None,
-    formula: str | None = None,
+    credential_id: Annotated[
+        str | None, Field(min_length=1, max_length=128, examples=["cred_..."])
+    ] = None,
+    chain: OptionalChain = None,
+    address: Annotated[
+        str | None,
+        Field(min_length=1, max_length=128, examples=["7xKz...base58..."]),
+    ] = None,
+    formula: OptionalFormula = None,
 ) -> dict:
     """Signed reputation attestation for an identity. Free.
 
@@ -244,26 +441,47 @@ def get_agent_reputation(
     {"found": False, ...} for an unknown identity. formula defaults to
     "rep-v1" (stable); pass "rep-v2" for reporter-weighted scoring.
 
+    Example: {"credential_id": "cred_..."}
+
+    Errors: identifying the subject both ways or neither way, an
+    unknown formula value, or chain without address (or vice versa)
+    returns an isError result naming the failure, with a Hint: and
+    the valid call shape. An unknown identity returns found=false
+    with a Hint: to check the ID or use a bound address.
+
     Args:
         credential_id: Subject identity (alternative to address).
         chain: "base" or "solana" (with address).
         address: Subject's bound address on chain.
         formula: "rep-v1" (default) or "rep-v2".
     """
-    result = _rep.get_agent_reputation(
-        credential_id=credential_id, chain=chain, address=address, formula=formula
-    )
+    try:
+        result = _rep.get_agent_reputation(
+            credential_id=credential_id, chain=chain, address=address, formula=formula
+        )
+    except TrustError as exc:
+        raise ToolError(str(exc)) from exc
     if result is None:
-        return {"found": False, "credential_id": credential_id}
+        return {
+            "found": False,
+            "credential_id": credential_id,
+            "hint": "no identity matches; check the credential_id, or "
+            "identify the subject by a bound (chain, address)",
+        }
     return {"found": True, "reputation": result}
 
 
 @mcp.tool(name="get_agent_reputation_history")
 def get_agent_reputation_history(
-    credential_id: str | None = None,
-    chain: str | None = None,
-    address: str | None = None,
-    formula: str | None = None,
+    credential_id: Annotated[
+        str | None, Field(min_length=1, max_length=128, examples=["cred_..."])
+    ] = None,
+    chain: OptionalChain = None,
+    address: Annotated[
+        str | None,
+        Field(min_length=1, max_length=128, examples=["7xKz...base58..."]),
+    ] = None,
+    formula: OptionalFormula = None,
 ) -> dict:
     """Score-over-time replay for an identity. Free.
 
@@ -273,17 +491,33 @@ def get_agent_reputation_history(
     an unknown identity. formula defaults to "rep-v1"; "rep-v2" replays
     with current reporter weights (retrospective — see README).
 
+    Example: {"chain": "solana", "address": "7xKz...base58..."}
+
+    Errors: identifying the subject both ways or neither way, an
+    unknown formula value, or chain without address (or vice versa)
+    returns an isError result naming the failure, with a Hint: and
+    the valid call shape. An unknown identity returns found=false
+    with a Hint: to check the ID or use a bound address.
+
     Args:
         credential_id: Subject identity (alternative to address).
         chain: "base" or "solana" (with address).
         address: Subject's bound address on chain.
         formula: "rep-v1" (default) or "rep-v2".
     """
-    result = _rep.get_agent_reputation_history(
-        credential_id=credential_id, chain=chain, address=address, formula=formula
-    )
+    try:
+        result = _rep.get_agent_reputation_history(
+            credential_id=credential_id, chain=chain, address=address, formula=formula
+        )
+    except TrustError as exc:
+        raise ToolError(str(exc)) from exc
     if result is None:
-        return {"found": False, "credential_id": credential_id}
+        return {
+            "found": False,
+            "credential_id": credential_id,
+            "hint": "no identity matches; check the credential_id, or "
+            "identify the subject by a bound (chain, address)",
+        }
     return {"found": True, "history": result}
 
 
@@ -307,8 +541,11 @@ def _single_tool_server(tool_name: str, fn) -> FastMCP:  # noqa: ANN001, ANN202
             f"Single-tool endpoint for the agent-trust-mcp {tool_name} tool. "
             "This server exposes exactly one tool; the full tool set lives "
             "on the aggregate agent-trust-mcp server. Outputs are "
-            "verification evidence, not truth certification."
+            "verification evidence, not truth certification. "
+            "Tool errors return isError results whose text names the "
+            "problem and carries a Hint: with the valid call shape."
         ),
+        middleware=[ErrorHintsMiddleware((tool_name,))],
     )
     srv.tool(name=tool_name)(fn)
     return srv

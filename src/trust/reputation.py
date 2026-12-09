@@ -71,6 +71,7 @@ import time
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 
+from .errors import hinted
 from .trust import (
     TrustError,
     _canonical,
@@ -234,30 +235,65 @@ def normalize_address(chain: str, address: str) -> str:
     """
     if chain not in CHAIN_FAMILIES:
         raise TrustError(
-            f"unsupported chain {chain!r} (supported: {', '.join(sorted(CHAIN_FAMILIES))})"
+            hinted(
+                f"unsupported chain {chain!r} (supported: {', '.join(sorted(CHAIN_FAMILIES))})",
+                "pass chain as 'base' or 'solana'",
+            )
         )
     if not isinstance(address, str) or not address:
-        raise TrustError("address must be a non-empty string")
+        raise TrustError(
+            hinted(
+                "address must be a non-empty string",
+                "pass the wallet address for the chain, e.g. a 0x... "
+                "address for base or a base58 address for solana",
+            )
+        )
     family = CHAIN_FAMILIES[chain]
     if family == "evm":
         if not _EVM_ADDRESS_RE.match(address):
-            raise TrustError(f"invalid EVM address for chain {chain!r}: {address!r}")
+            raise TrustError(
+                hinted(
+                    f"invalid EVM address for chain {chain!r}: {address!r}",
+                    "pass a 0x-prefixed 40-hex-char EVM address, e.g. "
+                    "0x1234567890AbcdEF1234567890aBcdef12345678",
+                )
+            )
         return address.lower()
     # solana
     if not 32 <= len(address) <= 44 or any(c not in _BASE58_ALPHABET for c in address):
-        raise TrustError(f"invalid Solana address: {address!r}")
+        raise TrustError(
+            hinted(
+                f"invalid Solana address: {address!r}",
+                "pass a base58 Solana address (32-44 chars) that decodes to 32 bytes",
+            )
+        )
     try:
         raw = _base58_decode(address)
     except ValueError as exc:
-        raise TrustError(f"invalid Solana address: {address!r}") from exc
+        raise TrustError(
+            hinted(
+                f"invalid Solana address: {address!r}",
+                "pass a base58 Solana address (32-44 chars) that decodes to 32 bytes",
+            )
+        ) from exc
     if len(raw) != 32:
-        raise TrustError(f"invalid Solana address (must decode to 32 bytes): {address!r}")
+        raise TrustError(
+            hinted(
+                f"invalid Solana address (must decode to 32 bytes): {address!r}",
+                "pass a base58 Solana address (32-44 chars) that decodes to 32 bytes",
+            )
+        )
     return address
 
 
 def _validate_chain(chain: object) -> str:
     if not isinstance(chain, str) or chain not in CHAIN_FAMILIES:
-        raise TrustError(f"chain must be one of: {', '.join(sorted(CHAIN_FAMILIES))}")
+        raise TrustError(
+            hinted(
+                f"chain must be one of: {', '.join(sorted(CHAIN_FAMILIES))}",
+                "pass chain as 'base' or 'solana'",
+            )
+        )
     return chain
 
 
@@ -293,7 +329,15 @@ def request_address_challenge(credential: dict, chain: str, address: str) -> dic
     """
     verdict = verify_agent_credential(credential)
     if not verdict["valid"]:
-        raise TrustError(f"invalid credential: {verdict['error']}")
+        raise TrustError(
+            hinted(
+                f"invalid credential: {verdict['error']}",
+                verdict.get(
+                    "hint",
+                    "pass the credential object exactly as returned by issue_agent_credential",
+                ),
+            )
+        )
     credential_id = verdict["claims"]["credential_id"]
     chain = _validate_chain(chain)
     norm = normalize_address(chain, address)
@@ -308,7 +352,13 @@ def request_address_challenge(credential: dict, chain: str, address: str) -> dic
             (chain, norm),
         ).fetchone()
         if row is not None and row["credential_id"] != credential_id:
-            raise TrustError(f"address {address} on {chain} is already bound to another identity")
+            raise TrustError(
+                hinted(
+                    f"address {address} on {chain} is already bound to another identity",
+                    "the owning identity must revoke this binding first "
+                    "(revoke_agent_address), or bind a different address",
+                )
+            )
         nonce = secrets.token_hex(16)
         expires_epoch = int(time.time()) + CHALLENGE_TTL_SECONDS
         expires_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(expires_epoch))
@@ -354,17 +404,41 @@ def _consume_challenge(
             "SELECT * FROM rep_challenges WHERE challenge_id = ?", (challenge_id,)
         ).fetchone()
         if row is None:
-            raise TrustError(f"unknown challenge_id {challenge_id!r}")
+            raise TrustError(
+                hinted(
+                    f"unknown challenge_id {challenge_id!r}",
+                    "request a fresh challenge with request_address_challenge "
+                    "and use its challenge_id",
+                )
+            )
         if row["used"]:
-            raise TrustError("challenge has already been used")
+            raise TrustError(
+                hinted(
+                    "challenge has already been used",
+                    "challenges are single-use; request a fresh challenge "
+                    "with request_address_challenge",
+                )
+            )
         if int(row["expires_at_epoch"]) < int(time.time()):
-            raise TrustError("challenge has expired")
+            raise TrustError(
+                hinted(
+                    "challenge has expired",
+                    "challenges expire after 10 minutes; request a fresh "
+                    "challenge with request_address_challenge",
+                )
+            )
         if (
             row["credential_id"] != credential_id
             or row["chain"] != chain
             or row["address_norm"] != address_norm
         ):
-            raise TrustError("challenge does not match this identity, chain, or address")
+            raise TrustError(
+                hinted(
+                    "challenge does not match this identity, chain, or address",
+                    "use the challenge issued for this exact credential, "
+                    "chain, and address, or request a new one",
+                )
+            )
         conn.execute("UPDATE rep_challenges SET used = 1 WHERE challenge_id = ?", (challenge_id,))
         conn.commit()
         return dict(row)
@@ -373,7 +447,13 @@ def _consume_challenge(
 def _decode_signature(signature: str) -> bytes:
     """Accept a 64-byte signature as base64 or base58. Anything else fails."""
     if not isinstance(signature, str) or not signature:
-        raise TrustError("proof signature must be a non-empty string")
+        raise TrustError(
+            hinted(
+                "proof signature must be a non-empty string",
+                "sign the challenge message with the wallet key and pass "
+                "the 64-byte signature as base64 or base58",
+            )
+        )
     try:
         raw = base64.b64decode(signature, validate=True)
     except (binascii.Error, ValueError):
@@ -383,9 +463,19 @@ def _decode_signature(signature: str) -> bytes:
     try:
         raw = _base58_decode(signature)
     except (ValueError, IndexError) as exc:
-        raise TrustError("proof signature is neither valid base64 nor base58") from exc
+        raise TrustError(
+            hinted(
+                "proof signature is neither valid base64 nor base58",
+                "pass the 64-byte Ed25519 signature encoded as base64 or base58",
+            )
+        ) from exc
     if len(raw) != 64:
-        raise TrustError("proof signature must decode to 64 bytes")
+        raise TrustError(
+            hinted(
+                "proof signature must decode to 64 bytes",
+                "pass the full 64-byte Ed25519 signature as base64 or base58",
+            )
+        )
     return raw
 
 
@@ -400,14 +490,30 @@ def verify_solana_signature(address: str, message: str, signature: str) -> bool:
     try:
         pub_bytes = _base58_decode(address)
     except (ValueError, IndexError) as exc:
-        raise TrustError(f"invalid Solana address: {address!r}") from exc
+        raise TrustError(
+            hinted(
+                f"invalid Solana address: {address!r}",
+                "pass a base58 Solana address (32-44 chars) that decodes to 32 bytes",
+            )
+        ) from exc
     if len(pub_bytes) != 32:
-        raise TrustError(f"invalid Solana address (must decode to 32 bytes): {address!r}")
+        raise TrustError(
+            hinted(
+                f"invalid Solana address (must decode to 32 bytes): {address!r}",
+                "pass a base58 Solana address (32-44 chars) that decodes to 32 bytes",
+            )
+        )
     sig = _decode_signature(signature)
     try:
         Ed25519PublicKey.from_public_bytes(pub_bytes).verify(sig, message.encode("utf-8"))
     except Exception as exc:  # noqa: BLE001 - any crypto failure means invalid
-        raise TrustError("Solana signature verification failed") from exc
+        raise TrustError(
+            hinted(
+                "Solana signature verification failed",
+                "sign the exact challenge message with the key for this "
+                "address; do not alter the message text",
+            )
+        ) from exc
     return True
 
 
@@ -428,10 +534,13 @@ def verify_evm_signature(address: str, message: str, signature: str) -> bool:
     remain credential-authenticated claims (``proof_status="unverified"``).
     """
     raise TrustError(
-        "EVM challenge-sign verification is not yet supported: an EVM binding "
-        "submitted with a proof cannot be verified and is rejected. Bind "
-        "without a proof for a credential-authenticated (unverified) binding, "
-        "or use a Solana address for a verified binding."
+        hinted(
+            "EVM challenge-sign verification is not yet supported: an EVM "
+            "binding submitted with a proof cannot be verified and is rejected",
+            "bind without a proof for a credential-authenticated "
+            "(unverified) binding, or use a Solana address for a "
+            "verified binding",
+        )
     )
 
 
@@ -447,13 +556,29 @@ def _verify_binding_proof(
     ``verify_evm_signature``) — an EVM proof is never silently accepted.
     """
     if not isinstance(proof, dict):
-        raise TrustError("proof must be an object {challenge_id, signature}")
+        raise TrustError(
+            hinted(
+                "proof must be an object {challenge_id, signature}",
+                'pass proof as {"challenge_id": "...", "signature": "..."} '
+                "from request_address_challenge",
+            )
+        )
     challenge_id = proof.get("challenge_id")
     signature = proof.get("signature")
     if not isinstance(challenge_id, str) or not challenge_id:
-        raise TrustError("proof.challenge_id must be a non-empty string")
+        raise TrustError(
+            hinted(
+                "proof.challenge_id must be a non-empty string",
+                "use the challenge_id returned by request_address_challenge",
+            )
+        )
     if not isinstance(signature, str) or not signature:
-        raise TrustError("proof.signature must be a non-empty string")
+        raise TrustError(
+            hinted(
+                "proof.signature must be a non-empty string",
+                "sign the challenge message and pass the 64-byte signature as base64 or base58",
+            )
+        )
     challenge = _consume_challenge(challenge_id, credential_id, chain, norm)
     family = CHAIN_FAMILIES[chain]
     if family == "solana":
@@ -492,22 +617,46 @@ def register_agent_addresses(credential: dict, addresses: list) -> dict:
     """
     verdict = verify_agent_credential(credential)
     if not verdict["valid"]:
-        raise TrustError(f"invalid credential: {verdict['error']}")
+        raise TrustError(
+            hinted(
+                f"invalid credential: {verdict['error']}",
+                verdict.get(
+                    "hint",
+                    "pass the credential object exactly as returned by issue_agent_credential",
+                ),
+            )
+        )
     claims = verdict["claims"]
     credential_id = claims["credential_id"]
 
     if not isinstance(addresses, list) or not 1 <= len(addresses) <= MAX_ADDRESSES_PER_CALL:
-        raise TrustError(f"addresses must be a list of 1-{MAX_ADDRESSES_PER_CALL} entries")
+        raise TrustError(
+            hinted(
+                f"addresses must be a list of 1-{MAX_ADDRESSES_PER_CALL} entries",
+                'pass 1-10 entries of {"chain": "base"|"solana", "address": "..."}',
+            )
+        )
     wanted: list[tuple[str, str, str, dict | None]] = []
     for entry in addresses:
         if not isinstance(entry, dict):
-            raise TrustError("each address entry must be an object {chain, address}")
+            raise TrustError(
+                hinted(
+                    "each address entry must be an object {chain, address}",
+                    'pass entries like {"chain": "solana", "address": "..."}',
+                )
+            )
         chain = _validate_chain(entry.get("chain"))
         address = entry.get("address")
         norm = normalize_address(chain, address)
         proof = entry.get("proof")
         if proof is not None and not isinstance(proof, dict):
-            raise TrustError("proof must be an object {challenge_id, signature}")
+            raise TrustError(
+                hinted(
+                    "proof must be an object {challenge_id, signature}",
+                    'pass proof as {"challenge_id": "...", "signature": "..."} '
+                    "from request_address_challenge",
+                )
+            )
         wanted.append((chain, address, norm, proof))
 
     _init_rep_db()
@@ -535,7 +684,11 @@ def register_agent_addresses(credential: dict, addresses: list) -> dict:
                 and existing["credential_id"] != credential_id
             ):
                 raise TrustError(
-                    f"address {address} on {chain} is already bound to another identity"
+                    hinted(
+                        f"address {address} on {chain} is already bound to another identity",
+                        "the owning identity must revoke this binding first "
+                        "(revoke_agent_address), or bind a different address",
+                    )
                 )
             already_verified = (
                 existing is not None
@@ -572,7 +725,11 @@ def register_agent_addresses(credential: dict, addresses: list) -> dict:
             if row is not None:
                 if row["credential_id"] != credential_id:
                     raise TrustError(
-                        f"address {address} on {chain} is already bound to another identity"
+                        hinted(
+                            f"address {address} on {chain} is already bound to another identity",
+                            "the owning identity must revoke this binding first "
+                            "(revoke_agent_address), or bind a different address",
+                        )
                     )
                 record = json.loads(row["record_json"])
                 record.setdefault("proof_status", "unverified")
@@ -685,7 +842,15 @@ def revoke_address_binding(credential: dict, chain: str, address: str) -> dict:
     """
     verdict = verify_agent_credential(credential)
     if not verdict["valid"]:
-        raise TrustError(f"invalid credential: {verdict['error']}")
+        raise TrustError(
+            hinted(
+                f"invalid credential: {verdict['error']}",
+                verdict.get(
+                    "hint",
+                    "pass the credential object exactly as returned by issue_agent_credential",
+                ),
+            )
+        )
     credential_id = verdict["claims"]["credential_id"]
     chain = _validate_chain(chain)
     norm = normalize_address(chain, address)
@@ -698,9 +863,20 @@ def revoke_address_binding(credential: dict, chain: str, address: str) -> dict:
             (chain, norm),
         ).fetchone()
         if row is None:
-            raise TrustError(f"no active binding for {address} on {chain}")
+            raise TrustError(
+                hinted(
+                    f"no active binding for {address} on {chain}",
+                    "check the chain and address spelling, or bind the "
+                    "address first with register_agent_addresses",
+                )
+            )
         if row["credential_id"] != credential_id:
-            raise TrustError("binding belongs to another identity and cannot be revoked")
+            raise TrustError(
+                hinted(
+                    "binding belongs to another identity and cannot be revoked",
+                    "only the owning identity can revoke; present that identity's credential",
+                )
+            )
         revoked_at = _now_iso()
         conn.execute(
             "UPDATE rep_address_bindings SET revoked_at = ? WHERE binding_id = ?",
@@ -758,43 +934,102 @@ def report_outcome(
     """
     verdict = verify_agent_credential(reporter_credential)
     if not verdict["valid"]:
-        raise TrustError(f"invalid reporter credential: {verdict['error']}")
+        raise TrustError(
+            hinted(
+                f"invalid reporter credential: {verdict['error']}",
+                verdict.get(
+                    "hint",
+                    "pass your reporter credential exactly as returned by issue_agent_credential",
+                ),
+            )
+        )
     reporter_id = verdict["claims"]["credential_id"]
 
     if outcome not in OUTCOMES:
-        raise TrustError(f"outcome must be one of: {', '.join(OUTCOMES)}")
+        raise TrustError(
+            hinted(
+                f"outcome must be one of: {', '.join(OUTCOMES)}",
+                "pass outcome as 'success', 'failure', or 'dispute'",
+            )
+        )
 
     by_id = subject_credential_id is not None
     by_addr = subject_chain is not None or subject_address is not None
     if by_id == by_addr:
         raise TrustError(
-            "identify the subject by credential_id OR by (subject_chain, subject_address)"
+            hinted(
+                "identify the subject by credential_id OR by (subject_chain, subject_address)",
+                'pass exactly one subject form, e.g. {"subject_credential_id": "cred_..."}',
+            )
         )
     if by_id:
         if not isinstance(subject_credential_id, str) or not subject_credential_id:
-            raise TrustError("subject_credential_id must be a non-empty string")
+            raise TrustError(
+                hinted(
+                    "subject_credential_id must be a non-empty string",
+                    "pass the subject's credential_id, or identify them by "
+                    "(subject_chain, subject_address)",
+                )
+            )
         subject_id = subject_credential_id
     else:
         if subject_chain is None or subject_address is None:
-            raise TrustError("subject_chain and subject_address must be given together")
+            raise TrustError(
+                hinted(
+                    "subject_chain and subject_address must be given together",
+                    "pass both subject_chain ('base' or 'solana') and "
+                    "subject_address, or use subject_credential_id",
+                )
+            )
         subject_id = resolve_address(subject_chain, subject_address)
         if subject_id is None:
-            raise TrustError(f"no identity is bound to {subject_address} on {subject_chain}")
+            raise TrustError(
+                hinted(
+                    f"no identity is bound to {subject_address} on {subject_chain}",
+                    "check the address spelling, or identify the subject by subject_credential_id",
+                )
+            )
     if subject_id == reporter_id:
-        raise TrustError("self-reports are not accepted: reputation comes from counterparties")
+        raise TrustError(
+            hinted(
+                "self-reports are not accepted: reputation comes from counterparties",
+                "report outcomes about other identities; your own score "
+                "moves only when counterparties report on you",
+            )
+        )
 
     amount: float | None = None
     if amount_usd is not None:
         try:
             amount = round(float(amount_usd), 2)
         except (TypeError, ValueError) as exc:
-            raise TrustError("amount_usd must be a number") from exc
+            raise TrustError(
+                hinted(
+                    "amount_usd must be a number",
+                    "pass the transaction amount as a JSON number, e.g. 49.99, or omit it",
+                )
+            ) from exc
         if not 0 <= amount <= 1_000_000_000:
-            raise TrustError("amount_usd must be between 0 and 1000000000")
+            raise TrustError(
+                hinted(
+                    "amount_usd must be between 0 and 1000000000",
+                    "pass an amount in that range, or omit amount_usd",
+                )
+            )
     if reference is not None and (not isinstance(reference, str) or not 1 <= len(reference) <= 200):
-        raise TrustError("reference must be a string of 1-200 chars")
+        raise TrustError(
+            hinted(
+                "reference must be a string of 1-200 chars",
+                "pass a short reference such as a consent_id or tx hash, or omit it",
+            )
+        )
     if note is not None and (not isinstance(note, str) or not 1 <= len(note) <= 500):
-        raise TrustError("note must be a string of 1-500 chars")
+        raise TrustError(
+            hinted(
+                "note must be a string of 1-500 chars",
+                "keep the note to one or two sentences, or omit it",
+            )
+        )
 
     record = {
         "event_id": "evt_" + secrets.token_hex(12),
@@ -831,7 +1066,11 @@ def report_outcome(
             conn.commit()
     except sqlite3.IntegrityError as exc:
         raise TrustError(
-            "duplicate report: this reporter already reported this reference for this subject"
+            hinted(
+                "duplicate report: this reporter already reported this reference for this subject",
+                "each (reporter, subject, reference) triple can be reported "
+                "once; use a new reference for a new transaction",
+            )
         ) from exc
     log.info(
         "outcome %s: %s reported %r on subject %s",
@@ -967,7 +1206,12 @@ def _validate_formula(formula: str | None) -> str:
     if formula is None:
         return FORMULA_ID
     if formula not in FORMULAS:
-        raise TrustError(f"formula must be one of: {', '.join(FORMULAS)}")
+        raise TrustError(
+            hinted(
+                f"formula must be one of: {', '.join(FORMULAS)}",
+                "pass 'rep-v1' (default) or 'rep-v2' for reporter-weighted scoring",
+            )
+        )
     return formula
 
 
@@ -977,13 +1221,28 @@ def _resolve_subject_id(
     by_id = credential_id is not None
     by_addr = chain is not None or address is not None
     if by_id == by_addr:
-        raise TrustError("identify the subject by credential_id OR by (chain, address)")
+        raise TrustError(
+            hinted(
+                "identify the subject by credential_id OR by (chain, address)",
+                'pass exactly one subject form, e.g. {"credential_id": "cred_..."}',
+            )
+        )
     if by_id:
         if not isinstance(credential_id, str) or not credential_id:
-            raise TrustError("credential_id must be a non-empty string")
+            raise TrustError(
+                hinted(
+                    "credential_id must be a non-empty string",
+                    "pass the subject's credential_id, or identify them by (chain, address)",
+                )
+            )
         return credential_id
     if chain is None or address is None:
-        raise TrustError("chain and address must be given together")
+        raise TrustError(
+            hinted(
+                "chain and address must be given together",
+                "pass both chain ('base' or 'solana') and address, or use credential_id",
+            )
+        )
     return resolve_address(chain, address)
 
 
