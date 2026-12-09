@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import calendar
 import json
 import logging
 import os
@@ -316,7 +317,10 @@ def verify_agent_credential(credential: dict) -> dict:
         }
     try:
         exp = time.strptime(str(claims["expires_at"]), "%Y-%m-%dT%H:%M:%SZ")
-        expired = time.mktime(exp) < _now_epoch() - 5  # 5s clock-skew grace
+        # expires_at is UTC ("...Z"): calendar.timegm interprets the struct
+        # as UTC. time.mktime would read it as local time — identical on
+        # Render's UTC containers, wrong anywhere else (v2.7.0 checklist).
+        expired = calendar.timegm(exp) < _now_epoch() - 5  # 5s clock-skew grace
     except (ValueError, TypeError):
         return {
             "valid": False,
