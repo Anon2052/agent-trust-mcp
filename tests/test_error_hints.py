@@ -9,6 +9,8 @@ wrong, the valid values, and the next step.
 
 from __future__ import annotations
 
+import json
+
 import pytest
 from fastapi.testclient import TestClient
 
@@ -215,3 +217,164 @@ def test_tool_descriptions_document_errors(client):
     for tool in tools.values():
         assert "Errors:" in tool["description"], tool["name"]
         assert "Example:" in tool["description"], tool["name"]
+
+
+# --- Transport-level JSON-RPC errors (SDK rejects below FastMCP) ------------
+# Live probes 2026-12-09: these shapes returned bare -32601/-32602 errors
+# or raw validation dumps with no hint. The envelope middleware now adds
+# Hint: + example while preserving HTTP status, JSON-RPC id, and code.
+
+
+def _post(client, payload, path: str = "/mcp"):
+    return client.post(path, json=payload, headers=HEADERS)
+
+
+def _assert_transport_hint(r, status: int, code: int, req_id) -> dict:
+    assert r.status_code == status
+    body = r.json()
+    assert body["jsonrpc"] == "2.0"
+    assert body["id"] == req_id
+    error = body["error"]
+    assert error["code"] == code
+    assert "Hint:" in error["message"]
+    assert "pydantic.dev" not in error["message"]
+    assert "Validation error" not in error["message"]
+    assert error["data"]["hint"] in error["message"]
+    assert "example" in error["data"]
+    return body
+
+
+@pytest.mark.parametrize("arguments", [[], "junk", 42])
+def test_transport_args_not_object_hinted_with_example(client, arguments):
+    r = _post(
+        client,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "tools/call",
+            "params": {"name": "verify_agent_credential", "arguments": arguments},
+        },
+    )
+    body = _assert_transport_hint(r, 200, -32602, 7)
+    assert "'arguments' must be a JSON object" in body["error"]["message"]
+    assert "Example:" in body["error"]["message"]
+    assert "verify_agent_credential takes" in body["error"]["message"]
+    assert "credential" in body["error"]["data"]["example"]
+
+
+@pytest.mark.parametrize("params", [{"arguments": {}}, {"name": None}, {"name": 42}])
+def test_transport_name_missing_or_invalid_lists_tools(client, params):
+    r = _post(client, {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": params})
+    body = _assert_transport_hint(r, 200, -32602, 7)
+    assert "issue_agent_credential" in body["error"]["message"]
+    assert "get_agent_reputation_history" in body["error"]["message"]
+    assert body["error"]["data"]["example"]["method"] == "tools/call"
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call"},
+        {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": None},
+    ],
+)
+def test_transport_params_missing_or_null_shows_shape(client, payload):
+    r = _post(client, payload)
+    body = _assert_transport_hint(r, 200, -32602, 7)
+    assert '"name"' in body["error"]["message"]
+    assert '"arguments"' in body["error"]["message"]
+    assert body["error"]["data"]["example"]["name"] == "issue_agent_credential"
+
+
+def test_transport_params_array_envelope_hinted(client):
+    r = _post(client, {"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": []})
+    body = _assert_transport_hint(r, 400, -32602, None)
+    assert body["error"]["message"].startswith(
+        "Invalid request: the body must be a single JSON-RPC 2.0 request object"
+    )
+    assert "'params' must be a JSON object" in body["error"]["message"]
+
+
+def test_transport_batch_body_envelope_hinted(client):
+    r = _post(
+        client,
+        [
+            {"jsonrpc": "2.0", "id": 10, "method": "tools/list"},
+            {"jsonrpc": "2.0", "id": 11, "method": "foo/bar"},
+        ],
+    )
+    body = _assert_transport_hint(r, 400, -32602, None)
+    assert "batch arrays are not accepted" in body["error"]["message"]
+
+
+@pytest.mark.parametrize("raw", [b'"hello"', b"42", b"null"])
+def test_transport_non_object_body_envelope_hinted(client, raw):
+    r = client.post("/mcp", content=raw, headers={**HEADERS, "Content-Type": "application/json"})
+    body = _assert_transport_hint(r, 400, -32602, None)
+    assert body["error"]["data"]["example"]["method"] == "tools/list"
+
+
+def test_transport_initialize_no_params_hinted(client):
+    r = _post(client, {"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+    body = _assert_transport_hint(r, 200, -32602, 1)
+    assert "protocolVersion" in body["error"]["message"]
+    assert "clientInfo" in body["error"]["message"]
+    assert body["error"]["data"]["example"]["capabilities"] == {}
+
+
+def test_transport_unknown_method_lists_supported(client):
+    r = _post(client, {"jsonrpc": "2.0", "id": 9, "method": "bogus/method"})
+    body = _assert_transport_hint(r, 200, -32601, 9)
+    assert body["error"]["message"].startswith("Method not found")
+    assert "tools/call" in body["error"]["message"]
+    assert "initialize" in body["error"]["message"]
+
+
+def test_transport_per_tool_mount_args_array_hinted(client):
+    r = _post(
+        client,
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {"name": "issue_agent_credential", "arguments": []},
+        },
+        path="/paid/mcp/issue_agent_credential",
+    )
+    body = _assert_transport_hint(r, 200, -32602, 4)
+    assert "Example:" in body["error"]["message"]
+
+
+def test_transport_parse_error_left_untouched(client):
+    r = client.post(
+        "/mcp",
+        content=b"this is not json{{{",
+        headers={**HEADERS, "Content-Type": "application/json"},
+    )
+    assert r.status_code == 400
+    body = r.json()
+    assert body["error"]["code"] == -32700
+    assert body["error"]["message"].startswith("Parse error")
+    assert "Hint:" not in body["error"]["message"]
+
+
+def test_transport_verify_verdict_passes_through_unchanged(client):
+    # Success-shaped by design: valid:false verdicts carry their own
+    # additive hint key and must not be rewritten as transport errors.
+    body = _call(client, "verify_agent_credential", {"credential": {}})
+    assert "error" not in body
+    assert body["id"] == 1
+    assert body["result"]["isError"] is False
+    verdict = json.loads(_result_text(body))
+    assert verdict["valid"] is False
+    assert set(verdict) == {"valid", "error", "hint"}
+    assert "missing claims" in verdict["error"]
+
+
+def test_transport_success_response_passes_through_unchanged(client):
+    r = _post(client, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+    assert r.status_code == 200
+    body = r.json()
+    assert "error" not in body
+    assert body["id"] == 2
+    assert len(body["result"]["tools"]) == 11
