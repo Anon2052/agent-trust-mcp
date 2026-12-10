@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-trust-mcp"
-version = "0.1.0"
+version = "0.1.1"
 description = "Agent identity + consent-trail MCP server (streamable HTTP) + REST API: signed agent credentials, per-transaction consent records, chargeback defense."
 readme = "README.md"
 requires-python = ">=3.10"
