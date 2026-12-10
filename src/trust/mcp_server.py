@@ -16,6 +16,7 @@ from fastmcp import FastMCP
 from fastmcp.exceptions import ToolError
 from pydantic import Field
 
+from . import SERVER_VERSION
 from . import reputation as _rep
 from . import trust as _trust
 from .errors import ErrorHintsMiddleware
@@ -60,6 +61,7 @@ OptionalFormula = Annotated[Literal["rep-v1", "rep-v2"] | None, Field(examples=[
 
 mcp = FastMCP(
     "agent-trust-mcp",
+    version=SERVER_VERSION,
     instructions=(
         "Agent identity, consent-trail, fraud-shield, and reputation tools "
         "for agentic commerce. "
@@ -537,6 +539,7 @@ def get_agent_reputation_history(
 def _single_tool_server(tool_name: str, fn) -> FastMCP:  # noqa: ANN001, ANN202
     srv = FastMCP(
         f"agent-trust-mcp-{tool_name}",
+        version=SERVER_VERSION,
         instructions=(
             f"Single-tool endpoint for the agent-trust-mcp {tool_name} tool. "
             "This server exposes exactly one tool; the full tool set lives "
