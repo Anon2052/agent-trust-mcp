@@ -19,6 +19,18 @@ deliver that here:
    (bare -32601/-32602, raw validation dumps) never reach layer 3;
    ``transport_error_hint`` builds their guidance and
    ``_McpEnvelopeMiddleware`` in ``rest_app.py`` applies it.
+5. Every tool error result also carries the same guidance as
+   machine-readable ``structuredContent`` (an ``error`` object with
+   code, message, hint, example, and per-argument problems), and
+   validation problems are phrased as plain corrective requirements
+   ("'spending_cap_usd' must be a number greater than 0 and at most
+   1000000. Valid example: 500") instead of raw validator wording,
+   so an agent can fix its call from either the text or the
+   structured form. Transport errors for unknown prompts and
+   missing resources are hinted too. Success-shaped verdicts
+   (``verify_agent_credential`` returning ``valid: false`` with its
+   own additive hint key, ``found: false`` lookups) are by design
+   and are never rewritten by these layers.
 """
 
 from __future__ import annotations
@@ -28,11 +40,11 @@ from typing import TYPE_CHECKING
 
 from fastmcp.exceptions import NotFoundError, ToolError, ValidationError
 from fastmcp.server.middleware import Middleware
+from fastmcp.tools.base import ToolResult
+from mcp import types as mt
 
 if TYPE_CHECKING:
     from fastmcp.server.middleware import CallNext, MiddlewareContext
-    from fastmcp.tools.base import ToolResult
-    from mcp import types as mt
 
 # One-line "what a valid call looks like" per tool, used in error text.
 _CREDENTIAL = (
@@ -102,35 +114,202 @@ def hinted(message: str, hint: str) -> str:
     return f"{message}{sep}Hint: {hint}"
 
 
-def _describe_validation_error(err: dict) -> str:
+# Plain corrective requirement + a valid example value per argument,
+# used to phrase validation problems as fixable instructions instead
+# of raw validator wording. Requirements and examples mirror the
+# Field bounds/examples in mcp_server.py.
+_CREDENTIAL_GUIDANCE = (
+    "must be a credential object as issued by issue_agent_credential "
+    "(claims plus signature, unmodified)",
+    '{"credential_id": "cred_...", "agent_name": "shopper-1", '
+    '"owner": "Acme Inc", "spending_cap_usd": 500, "scopes": ["shopping"], '
+    '"issued_at": "2026-12-09T00:00:00Z", "expires_at": "2027-01-08T00:00:00Z", '
+    '"issuer": "agent-trust-mcp", "signature": "<base64>"}',
+)
+_CHAIN_GUIDANCE = ('must be "base" or "solana"', '"solana"')
+_ADDRESS_GUIDANCE = (
+    "must be a non-empty address string of 1-128 characters",
+    '"7xKz...base58..."',
+)
+_FORMULA_GUIDANCE = ('must be "rep-v1" or "rep-v2"', '"rep-v1"')
+_CREDENTIAL_ID_GUIDANCE = (
+    "must be a non-empty credential ID string of 1-128 characters",
+    '"cred_..."',
+)
+TOOL_PARAM_GUIDANCE: dict[str, dict[str, tuple[str, str]]] = {
+    "issue_agent_credential": {
+        "agent_name": (
+            "must be a non-empty string of 1-100 characters",
+            '"shopper-1"',
+        ),
+        "owner": ("must be a non-empty string of 1-200 characters", '"Acme Inc"'),
+        "spending_cap_usd": (
+            "must be a number greater than 0 and at most 1000000",
+            "500",
+        ),
+        "scopes": (
+            "must be a non-empty array of scope strings (1-50 entries, each 1-64 characters)",
+            '["shopping"]',
+        ),
+        "ttl_days": ("must be an integer between 1 and 365 (default 30)", "30"),
+    },
+    "verify_agent_credential": {
+        "credential": _CREDENTIAL_GUIDANCE,
+    },
+    "capture_consent": {
+        "credential": _CREDENTIAL_GUIDANCE,
+        "merchant": ("must be a non-empty string of 1-200 characters", '"Example Store"'),
+        "amount_usd": ("must be a positive number", "49.99"),
+        "description": (
+            "must be a non-empty string of 1-500 characters",
+            '"2x running shoes"',
+        ),
+        "scope": (
+            "must be a string of 1-64 characters naming a scope granted "
+            "by the credential (optional)",
+            '"shopping"',
+        ),
+    },
+    "get_consent_record": {
+        "consent_id": (
+            "must be a non-empty consent ID string of 1-128 characters, "
+            "as returned by capture_consent",
+            '"con_0123456789abcdef"',
+        ),
+    },
+    "agent_spending": {
+        "credential": _CREDENTIAL_GUIDANCE,
+    },
+    "register_agent_addresses": {
+        "credential": _CREDENTIAL_GUIDANCE,
+        "addresses": (
+            "must be a non-empty array of address objects (1-10 entries, "
+            'each {"chain": "base"|"solana", "address": "..."})',
+            '[{"chain": "solana", "address": "7xKz...base58..."}]',
+        ),
+    },
+    "request_address_challenge": {
+        "credential": _CREDENTIAL_GUIDANCE,
+        "chain": _CHAIN_GUIDANCE,
+        "address": _ADDRESS_GUIDANCE,
+    },
+    "revoke_agent_address": {
+        "credential": _CREDENTIAL_GUIDANCE,
+        "chain": _CHAIN_GUIDANCE,
+        "address": _ADDRESS_GUIDANCE,
+    },
+    "report_outcome": {
+        "reporter_credential": _CREDENTIAL_GUIDANCE,
+        "outcome": ('must be one of "success", "failure", or "dispute"', '"success"'),
+        "subject_credential_id": _CREDENTIAL_ID_GUIDANCE,
+        "subject_chain": _CHAIN_GUIDANCE,
+        "subject_address": _ADDRESS_GUIDANCE,
+        "amount_usd": ("must be a number between 0 and 1000000000 (optional)", "49.99"),
+        "reference": (
+            "must be a non-empty string of 1-200 characters (optional)",
+            '"con_..."',
+        ),
+        "note": (
+            "must be a non-empty string of 1-500 characters (optional)",
+            '"Delivered on time"',
+        ),
+    },
+    "get_agent_reputation": {
+        "credential_id": _CREDENTIAL_ID_GUIDANCE,
+        "chain": _CHAIN_GUIDANCE,
+        "address": _ADDRESS_GUIDANCE,
+        "formula": _FORMULA_GUIDANCE,
+    },
+    "get_agent_reputation_history": {
+        "credential_id": _CREDENTIAL_ID_GUIDANCE,
+        "chain": _CHAIN_GUIDANCE,
+        "address": _ADDRESS_GUIDANCE,
+        "formula": _FORMULA_GUIDANCE,
+    },
+}
+
+
+def _describe_validation_error(tool_name: str, err: dict) -> tuple[str, dict]:
+    """One validation problem as (plain-language text, structured form)."""
     loc = ".".join(str(part) for part in err.get("loc", ())) or "arguments"
     kind = err.get("type", "")
-    if kind in ("missing", "missing_argument"):
-        return f"argument '{loc}' is required but was not provided"
-    if kind == "unexpected_keyword_argument":
-        return f"argument '{loc}' is not accepted by this tool"
-    detail = err.get("msg", "invalid value")
+    guidance_by_param = TOOL_PARAM_GUIDANCE.get(tool_name, {})
+    # Nested paths (e.g. "scopes.0", "credential.scopes") fall back to
+    # the top-level argument's guidance when the full path has none.
+    guidance = guidance_by_param.get(loc) or guidance_by_param.get(loc.split(".")[0])
     got = err.get("input")
     got_text = repr(got)
     if len(got_text) > 60:
         got_text = got_text[:57] + "..."
-    return f"argument '{loc}': {detail} (got {got_text})"
+    if kind in ("missing", "missing_argument"):
+        text = f"argument '{loc}' is required but was not provided"
+        if guidance:
+            text += f"; '{loc}' {guidance[0]}. Valid example: {guidance[1]}"
+        return text, {"argument": loc, "problem": "required argument was not provided"}
+    if kind == "unexpected_keyword_argument":
+        valid = ", ".join(guidance_by_param) or "none"
+        text = f"argument '{loc}' is not accepted by this tool; valid arguments are: {valid}"
+        return text, {"argument": loc, "problem": "argument is not accepted by this tool"}
+    if guidance:
+        text = f"argument '{loc}' {guidance[0]} (got {got_text}). Valid example: {guidance[1]}"
+        return text, {
+            "argument": loc,
+            "problem": f"'{loc}' {guidance[0]}",
+            "received": got_text,
+        }
+    detail = err.get("msg", "invalid value")
+    return f"argument '{loc}': {detail} (got {got_text})", {
+        "argument": loc,
+        "problem": detail,
+        "received": got_text,
+    }
+
+
+def _validation_problems(tool_name: str, error: ValidationError) -> tuple[list[str], list[dict]]:
+    cause = error.__cause__
+    errors = getattr(cause, "errors", None)
+    if callable(errors):
+        described = [_describe_validation_error(tool_name, err) for err in errors()]
+        if described:
+            return [text for text, _ in described], [form for _, form in described]
+    return [str(error)], []
 
 
 def validation_message(tool_name: str, error: ValidationError) -> str:
     """Render a FastMCP argument-validation failure with a usage hint."""
-    cause = error.__cause__
-    problems: list[str] = []
-    errors = getattr(cause, "errors", None)
-    if callable(errors):
-        problems = [_describe_validation_error(err) for err in errors()]
-    if not problems:
-        problems = [str(error)]
+    problems, _ = _validation_problems(tool_name, error)
     usage = TOOL_USAGE.get(tool_name, "")
     text = f"Invalid arguments for tool '{tool_name}': " + "; ".join(problems) + "."
     if usage:
         text = hinted(text, usage)
     return text
+
+
+def error_result(
+    tool_name: str,
+    code: str,
+    text: str,
+    hint: str,
+    problems: list[dict] | None = None,
+) -> ToolResult:
+    """A tool error result: hinted text plus the structured error form.
+
+    The structured form mirrors the text so an agent can act on either:
+    ``error.code`` classifies the failure, ``error.hint`` and
+    ``error.example`` give the fix, and ``error.problems`` (validation
+    failures only) lists each offending argument.
+    """
+    error: dict = {"code": code, "tool": tool_name, "message": text, "hint": hint}
+    example = TOOL_EXAMPLES.get(tool_name)
+    if example is not None:
+        error["example"] = {"arguments": example}
+    if problems:
+        error["problems"] = problems
+    return ToolResult(
+        content=[mt.TextContent(type="text", text=text)],
+        structured_content={"error": error},
+        is_error=True,
+    )
 
 
 def unknown_tool_message(tool_name: str, available: tuple[str, ...]) -> str:
@@ -247,6 +426,56 @@ def _is_envelope_dump(message: str) -> bool:
     return "pydantic.dev" in message or message.startswith("Validation error:")
 
 
+# SDK not-found messages that name the missing item but give no fix.
+_BARE_NOT_FOUND_PREFIXES = ("Unknown prompt", "Resource not found", "Unknown resource")
+
+# Prompts and resources this server actually serves (prompts/list and
+# resources/list are the live source; these constants mirror them for
+# error text). Trust registers no prompts and no resources.
+PROMPT_NAMES: tuple[str, ...] = ()
+RESOURCE_URIS: tuple[str, ...] = ()
+
+
+def _prompts_get_hint() -> tuple[str, dict]:
+    """Hint + example for a prompts/get not-found rejection."""
+    if PROMPT_NAMES:
+        example: dict = {"name": PROMPT_NAMES[0], "arguments": {}}
+        hint = (
+            '"params.name" must name one of this server\'s prompts: '
+            f"{', '.join(PROMPT_NAMES)}. Call prompts/list to see each "
+            f"prompt's arguments, then retry. Example: {_json_text(example)}."
+        )
+        return hint, example
+    example = _tools_list_example()
+    hint = (
+        "this server provides no prompts — prompts/list returns an "
+        "empty list, so no prompts/get name is valid here. Call "
+        "prompts/list to confirm, and use tools/list for this "
+        f"server's tools. Example: {_json_text(example)}."
+    )
+    return hint, example
+
+
+def _resources_read_hint() -> tuple[str, dict]:
+    """Hint + example for a resources/read not-found rejection."""
+    if RESOURCE_URIS:
+        example: dict = {"uri": RESOURCE_URIS[0]}
+        hint = (
+            '"params.uri" must name a resource this server provides: '
+            f"{', '.join(RESOURCE_URIS)}. Call resources/list to see valid "
+            f"URIs, then retry with one of them. Example: {_json_text(example)}."
+        )
+        return hint, example
+    example = _tools_list_example()
+    hint = (
+        "this server provides no resources — resources/list returns an "
+        "empty list, so no resources/read URI is valid here. Call "
+        "resources/list to confirm, and use tools/list for this "
+        f"server's tools. Example: {_json_text(example)}."
+    )
+    return hint, example
+
+
 def _tools_call_hint(params: object) -> tuple[str, object]:
     """Hint + example for a bare -32602 on tools/call, by params shape."""
     tools = tuple(TOOL_USAGE)
@@ -290,8 +519,9 @@ def transport_error_hint(code: int, message: str, request: object) -> tuple[str,
     ``request`` is the parsed JSON request body when known (any JSON
     value), else None. Returns None when the error is not one of the
     bare shapes this layer rewrites: only -32601 "Method not found",
-    -32602 "Invalid request parameters", and -32602 raw validation
-    dumps qualify. Already-hinted messages are left alone.
+    -32602 "Invalid request parameters", -32602 raw validation dumps,
+    and bare -32602 not-found notices ("Unknown prompt", "Resource
+    not found") qualify. Already-hinted messages are left alone.
     """
     if "Hint:" in message:
         return None
@@ -309,6 +539,13 @@ def transport_error_hint(code: int, message: str, request: object) -> tuple[str,
         return hinted("Method not found", hint), {"hint": hint, "example": example}
     if code != -32602:
         return None
+    if message.strip().startswith(_BARE_NOT_FOUND_PREFIXES):
+        method = request.get("method") if isinstance(request, dict) else None
+        if method == "prompts/get" or message.strip().startswith("Unknown prompt"):
+            hint, example = _prompts_get_hint()
+        else:
+            hint, example = _resources_read_hint()
+        return hinted(message.strip(), hint), {"hint": hint, "example": example}
     if _is_envelope_dump(message):
         example = _tools_list_example()
         parts = [
@@ -359,7 +596,15 @@ def transport_error_hint(code: int, message: str, request: object) -> tuple[str,
 
 
 class ErrorHintsMiddleware(Middleware):
-    """Ensure every tool error result carries actionable guidance."""
+    """Ensure every tool error result carries actionable guidance.
+
+    Errors are returned as error results (text + structured ``error``
+    object) rather than raised, so both forms reach the client. The
+    text is unchanged in substance from the raised form: what was
+    wrong, a ``Hint:`` with the valid call shape, and an example.
+    Success-shaped verdicts (``valid: false`` / ``found: false``
+    returns) pass through untouched — they are results, not errors.
+    """
 
     def __init__(self, tool_names: tuple[str, ...]) -> None:
         self._tool_names = tool_names
@@ -373,12 +618,25 @@ class ErrorHintsMiddleware(Middleware):
         try:
             return await call_next(context)
         except ValidationError as exc:
-            raise ToolError(validation_message(name, exc)) from exc
-        except NotFoundError as exc:
-            raise ToolError(unknown_tool_message(name, self._tool_names)) from exc
+            problems, structured = _validation_problems(name, exc)
+            usage = TOOL_USAGE.get(name, "")
+            text = f"Invalid arguments for tool '{name}': " + "; ".join(problems) + "."
+            if usage:
+                text = hinted(text, usage)
+            return error_result(name, "invalid_arguments", text, usage, structured)
+        except NotFoundError:
+            text = unknown_tool_message(name, self._tool_names)
+            hint = text.split("Hint: ", 1)[1] if "Hint: " in text else text
+            return error_result(name, "unknown_tool", text, hint)
         except ToolError as exc:
             message = str(exc)
-            usage = TOOL_USAGE.get(name)
-            if usage and "Hint:" not in message:
-                raise ToolError(hinted(message, usage)) from exc
-            raise
+            usage = TOOL_USAGE.get(name, "")
+            if "Hint:" in message:
+                text = message
+                hint = message.split("Hint: ", 1)[1]
+            elif usage:
+                text = hinted(message, usage)
+                hint = usage
+            else:
+                raise
+            return error_result(name, "tool_error", text, hint)

@@ -378,3 +378,205 @@ def test_transport_success_response_passes_through_unchanged(client):
     assert "error" not in body
     assert body["id"] == 2
     assert len(body["result"]["tools"]) == 11
+
+
+# --- Structured error form + plain corrective phrasing (rubric round 3) ---
+# Error results carry the same guidance as machine-readable
+# structuredContent, validation problems read as "must be ..." fix
+# instructions with a valid example, and prompts/resources not-found
+# errors are hinted like every other error surface. Success-shaped
+# verdicts (valid:false / found:false) are by design and stay
+# byte-for-byte the same shape.
+
+
+def _structured_error(body: dict) -> dict:
+    result = body["result"]
+    assert result["isError"] is True
+    return result["structuredContent"]["error"]
+
+
+def test_missing_args_error_has_structured_form(client):
+    body = _call(client, "issue_agent_credential", {})
+    err = _structured_error(body)
+    assert err["code"] == "invalid_arguments"
+    assert err["tool"] == "issue_agent_credential"
+    assert "agent_name" in err["message"]
+    assert "Hint:" in err["message"]
+    assert err["hint"]
+    assert err["example"]["arguments"] == {
+        "agent_name": "shopper-1",
+        "owner": "Acme Inc",
+        "spending_cap_usd": 500,
+        "scopes": ["shopping"],
+    }
+    assert {p["argument"] for p in err["problems"]} == {
+        "agent_name",
+        "owner",
+        "spending_cap_usd",
+        "scopes",
+    }
+
+
+def test_validation_text_uses_plain_corrective_phrasing(client):
+    text = _error_text(_call(client, "issue_agent_credential", {}))
+    assert "'agent_name' must be a non-empty string of 1-100 characters" in text
+    assert "Valid example:" in text
+    text = _error_text(
+        _call(
+            client,
+            "issue_agent_credential",
+            {
+                "agent_name": "a",
+                "owner": "Acme",
+                "spending_cap_usd": "lots",
+                "scopes": "shopping",
+            },
+        )
+    )
+    assert "'spending_cap_usd' must be a number greater than 0 and at most 1000000" in text
+    assert "Valid example: 500" in text
+    assert "'scopes' must be a non-empty array of scope strings" in text
+    assert "unable to parse" not in text  # no raw validator wording
+    assert "Input should be" not in text
+    text = _error_text(
+        _call(
+            client,
+            "capture_consent",
+            {
+                "credential": "nope",
+                "merchant": "Shop",
+                "amount_usd": 10,
+                "description": "thing",
+            },
+        )
+    )
+    assert "'credential' must be a credential object as issued by issue_agent_credential" in text
+    text = _error_text(
+        _call(
+            client,
+            "request_address_challenge",
+            {"credential": {}, "chain": "bitcoin", "address": "abc"},
+        )
+    )
+    assert '\'chain\' must be "base" or "solana"' in text
+
+
+def test_nested_argument_problem_falls_back_to_param_guidance(client):
+    body = _call(
+        client,
+        "issue_agent_credential",
+        {"agent_name": "a", "owner": "Acme", "spending_cap_usd": 100, "scopes": [123]},
+    )
+    err = _structured_error(body)
+    assert err["problems"][0]["argument"] == "scopes.0"
+    text = _error_text(body)
+    assert "'scopes.0' must be a non-empty array of scope strings" in text
+    assert "Valid example:" in text
+
+
+def test_unexpected_argument_lists_valid_arguments(client):
+    text = _error_text(
+        _call(
+            client,
+            "issue_agent_credential",
+            {
+                "agent_name": "a",
+                "owner": "Acme",
+                "spending_cap_usd": 100,
+                "scopes": ["shopping"],
+                "bogus": 1,
+            },
+        )
+    )
+    assert "bogus" in text and "not accepted" in text
+    assert "valid arguments are:" in text
+    assert "agent_name" in text and "ttl_days" in text
+
+
+def test_multi_problem_error_lists_each_argument(client):
+    body = _call(
+        client,
+        "issue_agent_credential",
+        {"agent_name": 42, "owner": "Acme", "spending_cap_usd": "x", "scopes": "x"},
+    )
+    err = _structured_error(body)
+    assert {p["argument"] for p in err["problems"]} == {
+        "agent_name",
+        "spending_cap_usd",
+        "scopes",
+    }
+    text = _error_text(body)
+    assert "'agent_name' must be" in text and "'spending_cap_usd' must be" in text
+
+
+def test_domain_error_has_structured_form(client):
+    body = _call(
+        client,
+        "capture_consent",
+        {"credential": {}, "merchant": "Shop", "amount_usd": 10, "description": "thing"},
+    )
+    err = _structured_error(body)
+    assert err["code"] == "tool_error"
+    assert err["tool"] == "capture_consent"
+    assert "invalid credential" in err["message"]
+    assert err["hint"]
+    assert err["example"]["arguments"]["merchant"] == "Example Store"
+    assert "problems" not in err
+
+
+def test_unknown_tool_error_has_structured_form(client):
+    body = _call(client, "no_such_tool", {})
+    err = _structured_error(body)
+    assert err["code"] == "unknown_tool"
+    assert "issue_agent_credential" in err["hint"]
+    assert "get_agent_reputation_history" in err["hint"]
+
+
+def test_verify_verdict_shape_unchanged_by_structured_errors(client):
+    # valid:false is a success-shaped verdict by design: it must keep
+    # its exact {valid, error, hint} shape and must not gain the
+    # structured error wrapper the error paths now carry.
+    body = _call(client, "verify_agent_credential", {"credential": {}})
+    result = body["result"]
+    assert result["isError"] is False
+    verdict = json.loads(_result_text(body))
+    assert verdict["valid"] is False
+    assert set(verdict) == {"valid", "error", "hint"}
+    assert "missing claims" in verdict["error"]
+    structured = result.get("structuredContent")
+    if structured is not None:
+        assert structured == verdict
+
+
+def test_prompts_get_unknown_prompt_hinted(client):
+    r = _post(
+        client,
+        {
+            "jsonrpc": "2.0",
+            "id": 7,
+            "method": "prompts/get",
+            "params": {"name": "nope", "arguments": {}},
+        },
+    )
+    assert r.status_code == 200
+    err = r.json()["error"]
+    assert err["code"] == -32602
+    assert "Unknown prompt" in err["message"]
+    assert "Hint:" in err["message"]
+    assert "prompts/list" in err["data"]["hint"]
+    assert "no prompts" in err["data"]["hint"]
+
+
+def test_resources_read_not_found_hinted(client):
+    r = _post(
+        client,
+        {"jsonrpc": "2.0", "id": 7, "method": "resources/read", "params": {"uri": "file:///nope"}},
+    )
+    assert r.status_code == 200
+    err = r.json()["error"]
+    assert err["code"] == -32602
+    assert "Resource not found" in err["message"]
+    assert "Hint:" in err["message"]
+    assert err["data"]["uri"] == "file:///nope"  # SDK context preserved
+    assert "resources/list" in err["data"]["hint"]
+    assert err["data"]["example"]["method"] == "tools/list"
