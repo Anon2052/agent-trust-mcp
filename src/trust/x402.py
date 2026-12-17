@@ -3636,63 +3636,48 @@ def _discovery_note_enabled() -> str:
     )
 
 
+# Canonical public origin for absolute discovery URLs. x402-conformance
+# P10 (and x402scan-style discovery clients) match the paid URL against
+# the manifest's resource URLs, so path-only entries read as "0 routes
+# listed". Env-overridable for staging hosts; defaults to production.
+DISCOVERY_ORIGIN_DEFAULT = "https://trust.ioconnex.dev"
+
+
+def discovery_origin() -> str:
+    return os.environ.get("PUBLIC_ORIGIN", DISCOVERY_ORIGIN_DEFAULT).rstrip("/")
+
+
+def _manifest_resource(path: str, method: str, tool: str) -> dict:
+    return {
+        "type": "http",
+        "path": path,
+        "url": f"{discovery_origin()}{path}",
+        "method": method,
+        "tool": tool,
+        "price_usdc": str(tool_price_usdc(tool)),
+    }
+
+
 def _manifest_resources() -> list[dict]:
     """Every paid resource: canonical routes, /paid aliases, MCP tools.
 
     Prices come from the single price map (``tool_price_usdc``) —
-    there is deliberately NO duplicated price table here.
+    there is deliberately NO duplicated price table here. Each entry
+    carries both the ``path`` (existing consumers) and the absolute
+    ``url`` on the canonical origin (discovery clients that match
+    paid URLs, e.g. x402-conformance P10).
     """
     resources: list[dict] = []
     for path, method in PAID_REST_ROUTES.items():
         tool = _rest_route(path.replace("{consent_id}", "con_example"))[0]
-        resources.append(
-            {
-                "type": "http",
-                "path": path,
-                "method": method,
-                "tool": tool,
-                "price_usdc": str(tool_price_usdc(tool)),
-            }
-        )
+        resources.append(_manifest_resource(path, method, tool))
     for alias, tool in REST_ALIAS_MAP.items():
-        resources.append(
-            {
-                "type": "http",
-                "path": alias,
-                "method": "POST",
-                "tool": tool,
-                "price_usdc": str(tool_price_usdc(tool)),
-            }
-        )
-    resources.append(
-        {
-            "type": "http",
-            "path": "/paid/consent/{consent_id}",
-            "method": "GET",
-            "tool": "get_consent_record",
-            "price_usdc": str(tool_price_usdc("get_consent_record")),
-        }
-    )
+        resources.append(_manifest_resource(alias, "POST", tool))
+    resources.append(_manifest_resource("/paid/consent/{consent_id}", "GET", "get_consent_record"))
     for tool in sorted(PAID_TOOLS):
-        resources.append(
-            {
-                "type": "http",
-                "path": "/mcp",
-                "method": "POST",
-                "tool": tool,
-                "price_usdc": str(tool_price_usdc(tool)),
-            }
-        )
+        resources.append(_manifest_resource("/mcp", "POST", tool))
     for tool in sorted(PAID_TOOLS):
-        resources.append(
-            {
-                "type": "http",
-                "path": f"/paid/mcp/{tool}",
-                "method": "POST",
-                "tool": tool,
-                "price_usdc": str(tool_price_usdc(tool)),
-            }
-        )
+        resources.append(_manifest_resource(f"/paid/mcp/{tool}", "POST", tool))
     return resources
 
 
