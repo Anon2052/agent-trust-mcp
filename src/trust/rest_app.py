@@ -441,6 +441,37 @@ class _BareMcpAsgi:
         await self.mcp_asgi(bare, receive, send)
 
 
+# --- HSTS (Optitransfer conformance fix, 2026-12-17) -----------------------
+# Strict-Transport-Security on every response, including 402 challenges
+# from the x402 middleware, so this middleware is added LAST (outermost
+# in Starlette's stack). max-age only: no includeSubDomains (subdomains
+# of ioconnex.dev are separate services) and no preload.
+HSTS_HEADER_VALUE = "max-age=31536000"
+
+
+class _HstsMiddleware:
+    """Pure-ASGI middleware stamping HSTS on every HTTP response."""
+
+    def __init__(self, app):  # noqa: ANN001, ANN204
+        self.app = app
+
+    async def __call__(self, scope, receive, send):  # noqa: ANN001, ANN202
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def _send(message):  # noqa: ANN001, ANN202
+            if message.get("type") == "http.response.start":
+                headers = message.setdefault("headers", [])
+                if not any(k.lower() == b"strict-transport-security" for k, _ in headers):
+                    headers.append(
+                        (b"strict-transport-security", HSTS_HEADER_VALUE.encode("latin-1"))
+                    )
+            await send(message)
+
+        await self.app(scope, receive, _send)
+
+
 def create_app(rate_limit: str | None = None) -> FastAPI:
     # MCP sub-app first: its lifespan must be handed to the parent FastAPI app,
     # otherwise FastMCP's session task group never initializes and every
@@ -527,6 +558,8 @@ def create_app(rate_limit: str | None = None) -> FastAPI:
 
     app.state.limiter = limiter
     app.add_middleware(SlowAPIMiddleware)
+    # HSTS outermost: also covers x402 402s and rate-limit 429s.
+    app.add_middleware(_HstsMiddleware)
 
     limit = rate_limit or DEFAULT_RATE_LIMIT
 
