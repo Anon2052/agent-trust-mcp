@@ -3747,7 +3747,7 @@ def discovery_manifest() -> dict:
         "note": note,
         "service": "agent-trust-mcp",
         "protocol": "x402",
-        "version": X402_VERSION,
+        "version": X402_V2_VERSION,
         # Challenges are emitted as true x402 v2 (PAYMENT-REQUIRED
         # header); v1 payments via X-Payment remain accepted.
         "x402_versions": list(SUPPORTED_X402_VERSIONS),
